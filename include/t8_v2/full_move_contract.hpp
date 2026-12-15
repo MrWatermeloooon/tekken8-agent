@@ -795,7 +795,11 @@ T8_FULL_HD constexpr int full_move_observation_size(bool memory, bool noise) {
     return kFullMoveObservationSize + (memory ? kFullMoveMemoryFeatures : 0) + (noise ? kFullMoveNoiseFeatures : 0);
 }
 inline const char* full_move_observation_contract(bool memory, bool noise, bool screen = false) {
-    if (screen) return noise ? "full-move-screen-noise-151-v5" : "full-move-screen-148-v5";  // no screen memory yet
+    if (screen) {
+        // Checkpoint headers store observation_contract in char[32] (< 32 chars including NUL).
+        if (memory) return noise ? "full-move-screen-noise-m-241-v5" : "full-move-screen-memory-238-v5";
+        return noise ? "full-move-screen-noise-151-v5" : "full-move-screen-148-v5";
+    }
     if (memory && noise) return "full-move-memory-noise-241-v3";
     if (noise) return "full-move-noise-151-v3";
     if (memory) return kFullMoveMemoryObservationContract;
@@ -901,9 +905,42 @@ T8_FULL_HD constexpr bool screen_view_feature(int index) {
         index == 58 || index == 59 || index == 63;
 }
 
-// Zeroes every state feature the screen cannot provide (the roster one-hots stay). Applied
-// after any noise, so a misdetection only shows in features the screen really has.
-T8_FULL_HD inline void apply_screen_view(float* out) {
+// Screen-observable subset of the kFullMoveMemoryFeatures (90-float) memory block
+// (own fighter 0..44, opponent 45..89). Each fighter block has:
+//   - kMemorySlots (4) x kMemorySlotFeatures (10):
+//       0..3  hit level (high, mid, low, throw)       - kept (move recognizer / own commands)
+//       4     no-hit level                            - zeroed (not emitted by the 4-class move recognizer)
+//       5..8  outcome (hit, counter, blocked, missed) - zeroed (privileged contact/guard state)
+//       9     age / recency                           - kept
+//   - kMemoryTraces (5) at offset 40..44:
+//       0     crouching                               - kept (pose model)
+//       1     backing off                             - kept (screen position/motion)
+//       2     sidestepping                            - kept (screen lateral motion/pose)
+//       3     guarding (in_blockstun)                 - zeroed (blockstun is not read from screen)
+//       4     attacking                               - kept (move recognizer / own commands)
+T8_FULL_HD constexpr bool screen_view_memory_feature(int index) {
+    if (index < 0 || index >= kFullMoveMemoryFeatures) return false;
+    const int local = index % kMemoryFighterFeatures;
+    const int slot_area = kMemorySlots * kMemorySlotFeatures;
+    if (local < slot_area) {
+        const int feat = local % kMemorySlotFeatures;
+        return (feat >= 0 && feat <= 3) || feat == 9;
+    }
+    const int trace = local - slot_area;
+    return trace == 0 || trace == 1 || trace == 2 || trace == 4;
+}
+
+// Masks non-screen-observable features in the kFullMoveMemoryFeatures block (starting at memory_out).
+T8_FULL_HD inline void apply_screen_memory_view(float* memory_out) {
+    for (int index = 0; index < kFullMoveMemoryFeatures; ++index) {
+        if (!screen_view_memory_feature(index)) memory_out[index] = 0.0F;
+    }
+}
+
+// Zeroes every state feature the screen cannot provide (the roster one-hots stay). When `memory`
+// is true, also masks non-screen-observable memory features starting at kFullMoveObservationSize.
+// Applied after any noise, so a misdetection only shows in features the screen really has.
+T8_FULL_HD inline void apply_screen_view(float* out, bool memory = false) {
     // Postures as the pose model sees them: a wakeup lies on the floor (grounded), a wall splat
     // stands against the wall (standing). Posture one-hots: own 8-13, opponent 14-19, in the order
     // standing, crouching, airborne, grounded, wakeup, wall splat.
@@ -916,6 +953,7 @@ T8_FULL_HD inline void apply_screen_view(float* out) {
     for (int index = 0; index < kFullMoveStateFeatures; ++index) {
         if (!screen_view_feature(index)) out[index] = 0.0F;
     }
+    if (memory) apply_screen_memory_view(out + kFullMoveObservationSize);
 }
 
 T8_FULL_HD inline void encode_noise_levels(const NoiseLevels& levels, float* out) {

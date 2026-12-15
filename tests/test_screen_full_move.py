@@ -198,3 +198,125 @@ def test_live_move_recognizer_tcn_buffers_and_predicts(tmp_path):
     assert pred.attacking is True
     assert pred.level == "mid"
     assert abs(pred.frames_to_hit - 12.0) < 1e-3
+
+
+def _parse_int_const(source: str, name: str) -> int:
+    match = re.search(rf"constexpr\s+int\s+{name}\s*=\s*(\d+)\s*;", source)
+    assert match, f"{name} not found in full_move_contract.hpp"
+    return int(match.group(1))
+
+
+def test_screen_observation_contracts_cover_all_four_variants():
+    source = CONTRACT.read_text(encoding="utf-8")
+
+    # Parse memory & noise dimensions from the C++ contract and verify full_move_observation_size.
+    slots = _parse_int_const(source, "kMemorySlots")
+    slot_features = _parse_int_const(source, "kMemorySlotFeatures")
+    traces = _parse_int_const(source, "kMemoryTraces")
+    noise_features = _parse_int_const(source, "kFullMoveNoiseFeatures")
+    memory_features = 2 * (slots * slot_features + traces)
+    assert memory_features == 90
+    assert noise_features == 3
+
+    base_obs_match = re.search(r"static_assert\(kFullMoveMemoryObservationSize\s*==\s*(\d+)", source)
+    assert base_obs_match, "kFullMoveMemoryObservationSize static_assert not found"
+    memory_obs_size = int(base_obs_match.group(1))
+    base_obs_size = memory_obs_size - memory_features
+    assert base_obs_size == 148
+
+    assert re.search(
+        r"full_move_observation_size\(bool\s+memory,\s*bool\s+noise\)\s*\{\s*"
+        r"return\s+kFullMoveObservationSize\s*\+\s*\(memory\s*\?\s*kFullMoveMemoryFeatures\s*:\s*0\)\s*\+\s*"
+        r"\(noise\s*\?\s*kFullMoveNoiseFeatures\s*:\s*0\);",
+        source,
+    ), "full_move_observation_size formula changed unexpectedly"
+
+    fn_match = re.search(
+        r"full_move_observation_contract\(bool\s+memory,\s*bool\s+noise,\s*bool\s+screen\s*=\s*false\)\s*\{(.*?)\n\}",
+        source,
+        re.DOTALL,
+    )
+    assert fn_match, "full_move_observation_contract not found"
+    fn_body = fn_match.group(1)
+
+    screen_branch_match = re.search(
+        r"if\s*\(screen\)\s*\{(.*?)\}",
+        fn_body,
+        re.DOTALL,
+    )
+    assert screen_branch_match, "if (screen) branch not found in full_move_observation_contract"
+    screen_branch = screen_branch_match.group(1)
+
+    mem_branch_match = re.search(
+        r'if\s*\(memory\)\s*return\s+noise\s*\?\s*"([^"]+)"\s*:\s*"([^"]+)"\s*;',
+        screen_branch,
+    )
+    assert mem_branch_match, "screen && memory branch not found"
+    non_mem_branch_match = re.search(
+        r'(?<!\))\s+return\s+noise\s*\?\s*"([^"]+)"\s*:\s*"([^"]+)"\s*;',
+        screen_branch.replace(mem_branch_match.group(0), ""),
+    )
+    assert non_mem_branch_match, "screen && !memory branch not found"
+
+    actual = {
+        (False, False): non_mem_branch_match.group(2),
+        (False, True): non_mem_branch_match.group(1),
+        (True, False): mem_branch_match.group(2),
+        (True, True): mem_branch_match.group(1),
+    }
+
+    expected = [
+        (False, False, 148, "full-move-screen-148-v5"),
+        (False, True, 151, "full-move-screen-noise-151-v5"),
+        (True, False, 238, "full-move-screen-memory-238-v5"),
+        (True, True, 241, "full-move-screen-noise-m-241-v5"),
+    ]
+    for memory, noise, size, contract_name in expected:
+        computed_size = base_obs_size + (memory_features if memory else 0) + (noise_features if noise else 0)
+        assert computed_size == size
+        assert actual[(memory, noise)] == contract_name
+        assert len(contract_name) < 32, f"{contract_name} exceeds 32-byte .t8ppo contract header limit"
+        assert contract_name.startswith("full-move-screen")
+        assert ("noise" in contract_name) == noise
+        assert f"-{size}-v5" in contract_name
+
+
+def test_screen_memory_view_mask_is_consistent_with_memory_layout():
+    source = CONTRACT.read_text(encoding="utf-8")
+
+    # CUDA-safe helpers and backwards-compatible apply_screen_view signature.
+    assert re.search(r"T8_FULL_HD\s+constexpr\s+bool\s+screen_view_memory_feature\(int\s+index\)", source)
+    assert re.search(r"T8_FULL_HD\s+inline\s+void\s+apply_screen_memory_view\(float\*\s+memory_out\)", source)
+    assert re.search(r"T8_FULL_HD\s+inline\s+void\s+apply_screen_view\(float\*\s+out,\s*bool\s+memory\s*=\s*false\)", source)
+
+    # apply_screen_memory_view loops over all kFullMoveMemoryFeatures and apply_screen_view delegates when memory=true.
+    mem_view_match = re.search(
+        r"apply_screen_memory_view\(float\*\s+memory_out\)\s*\{(.*?)\n\}",
+        source,
+        re.DOTALL,
+    )
+    assert mem_view_match
+    assert "kFullMoveMemoryFeatures" in mem_view_match.group(1)
+    assert "screen_view_memory_feature(index)" in mem_view_match.group(1)
+
+    screen_view_match = re.search(
+        r"apply_screen_view\(float\*\s+out,\s*bool\s+memory\s*=\s*false\)\s*\{(.*?)\n\}",
+        source,
+        re.DOTALL,
+    )
+    assert screen_view_match
+    assert "if (memory) apply_screen_memory_view(out + kFullMoveObservationSize);" in screen_view_match.group(1)
+
+    # Verify the predicate keeps hit levels (0..3), age (9), and non-guard habit traces (0, 1, 2, 4),
+    # while zeroing no-hit level (4), outcomes (5..8), and guarding/blockstun trace (3).
+    pred_match = re.search(
+        r"screen_view_memory_feature\(int\s+index\)\s*\{(.*?)\n\}",
+        source,
+        re.DOTALL,
+    )
+    assert pred_match
+    pred_body = pred_match.group(1)
+    assert "kFullMoveMemoryFeatures" in pred_body
+    assert "kMemoryFighterFeatures" in pred_body
+    assert "(feat >= 0 && feat <= 3) || feat == 9" in pred_body
+    assert "trace == 0 || trace == 1 || trace == 2 || trace == 4" in pred_body
