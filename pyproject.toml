@@ -16,6 +16,12 @@ cv = [
 gamepad = [
     "vgamepad>=0.1.0",
 ]
+pose = [
+    "ultralytics>=8.3",
+]
+viz = [
+    "pygame>=2.5",
+]
 live = [
     "dxcam>=0.0.5",
     "keyboard>=0.13.5",
@@ -31,6 +37,7 @@ live-linux = [
     "torch>=2.13",
 ]
 dev = [
+    "pygame>=2.5",
     "pytest>=8.0",
 ]
 

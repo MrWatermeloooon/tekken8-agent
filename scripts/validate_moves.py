@@ -53,13 +53,86 @@ def read_panel(camera, lines: PracticeLineReader) -> dict:
     return {key: value for key, value in reads[0].items() if reads[1].get(key) == value}
 
 
+def _field(obj, name: str, default=None):
+    return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
+
+
 def testable(command) -> bool:
     """A parsed command with certain inputs and no state requirement (a CommandSpec or its dict)."""
-    field = (lambda obj, name, default=None: obj.get(name, default) if isinstance(obj, dict)
-             else getattr(obj, name, default))
-    steps = field(command, "steps", ()) or ()
-    return (field(command, "parser_status") == "parsed" and bool(steps) and not field(command, "requirements", ())
-            and not any(field(step, "uncertain", False) or field(step, "requirement") for step in steps))
+    steps = _field(command, "steps", ()) or ()
+    return (_field(command, "parser_status") == "parsed" and bool(steps) and not _field(command, "requirements", ())
+            and not any(_field(step, "uncertain", False) or _field(step, "requirement") for step in steps))
+
+
+_SUPPORTED_COMMAND_REQUIREMENTS = frozenset({"FC", "HFC", "WS", "SS", "H"})
+_SUPPORTED_STEP_REQUIREMENTS = frozenset({"WS", "SS"})
+_SUPPORTED_POSTURES = frozenset({"standing", "crouching", "while_standing"})
+
+
+def required_setup_state(move: dict, command: dict) -> str | None:
+    """Classify the single Practice setup state needed to test a move, or None if unsupported.
+
+    Returns one of ``"standing"``, ``"crouching"``, ``"while_standing"``, ``"sidestep"``,
+    ``"heat"``, or ``None`` for moves that cannot be set up with a single state transition
+    (uncertain/unparsed commands, Rage, character stances, back-turned, airborne, situational
+    triggers, or multi-requirement combinations such as Heat + Sidestep).
+    """
+    if command is None:
+        return None
+    steps = _field(command, "steps", ()) or ()
+    if _field(command, "parser_status") != "parsed" or not steps:
+        return None
+    if any(_field(step, "uncertain", False) for step in steps):
+        return None
+
+    cmd_reqs = {str(req).upper() for req in (_field(command, "requirements", ()) or ()) if req}
+    step_reqs = {str(_field(step, "requirement")).upper() for step in steps if _field(step, "requirement")}
+    if step_reqs - _SUPPORTED_STEP_REQUIREMENTS:
+        return None
+    all_reqs = cmd_reqs | step_reqs
+    if all_reqs - _SUPPORTED_COMMAND_REQUIREMENTS:
+        return None
+
+    legal_state = (move.get("legal_state") or {}) if isinstance(move, dict) else {}
+    if (legal_state.get("requires_rage")
+            or legal_state.get("requires_running")
+            or legal_state.get("stances")
+            or legal_state.get("situations")):
+        return None
+
+    posture = str(legal_state.get("posture") or "standing").lower()
+    if posture not in _SUPPORTED_POSTURES:
+        return None
+
+    states: set[str] = set()
+    if posture == "crouching" or "FC" in all_reqs or "HFC" in all_reqs:
+        states.add("crouching")
+    if posture == "while_standing" or "WS" in all_reqs:
+        states.add("while_standing")
+    if legal_state.get("requires_sidestep") or "SS" in all_reqs:
+        states.add("sidestep")
+    if legal_state.get("requires_heat") or "H" in all_reqs:
+        states.add("heat")
+
+    if not states:
+        return "standing"
+    if len(states) == 1:
+        return next(iter(states))
+    return None
+
+
+def setup_actions_for_state(state: str) -> list[tuple[str, float]]:
+    """Return the controller ``(action_name, hold_seconds)`` sequence for a setup state."""
+    sequences: dict[str, list[tuple[str, float]]] = {
+        "standing": [],
+        "crouching": [("crouch", 0.35)],
+        "while_standing": [("crouch", 0.35), ("stand", 0.05)],
+        "sidestep": [("sidestep_left", 0.05)],
+        "heat": [("heat_burst", 0.10), ("neutral", 1.20)],
+    }
+    if state not in sequences:
+        raise ValueError(f"unsupported setup state: {state!r}")
+    return list(sequences[state])
 
 
 def perform(controller, table, index: int, stop) -> bool:
@@ -95,6 +168,8 @@ def main() -> int:
                         help="extra frames for each later follow-up input")
     parser.add_argument("--dash-button-delay-frames", type=float, default=4,
                         help="frames a held direction (f,F+2) is pressed alone before its button")
+    parser.add_argument("--include-non-standing", action="store_true",
+                        help="also validate crouching/FC, while-standing (WS), sidestep (SS), and Heat moves")
     args = parser.parse_args()
     import dxcam
     import keyboard
@@ -106,9 +181,21 @@ def main() -> int:
     moves = {move["stable_id"]: move for move in catalog.moves}
     table = build_candidate_table(catalog, args.character)
     chosen = set(args.moves.split(",")) if args.moves else None
-    indices = [i for i, command in enumerate(table.commands)
-               if not table.is_universal(i) and command is not None and testable(command)
-               and (chosen is None or table.stable_ids[i] in chosen)]
+    if args.include_non_standing:
+        indices = []
+        for i, command in enumerate(table.commands):
+            if table.is_universal(i) or command is None:
+                continue
+            stable_id = table.stable_ids[i]
+            if chosen is not None and stable_id not in chosen:
+                continue
+            move = moves.get(stable_id) or moves.get(stable_id.split("~")[0])
+            if move is not None and required_setup_state(move, command) is not None:
+                indices.append(i)
+    else:
+        indices = [i for i, command in enumerate(table.commands)
+                   if not table.is_universal(i) and command is not None and testable(command)
+                   and (chosen is None or table.stable_ids[i] in chosen)]
     results = []
     if args.resume and (args.out / f"{args.character}.jsonl").exists():
         since = time.mktime(time.strptime(args.since or date.today().isoformat(), "%Y-%m-%d"))
@@ -155,6 +242,8 @@ def main() -> int:
                 continue
             startup = move.get("startup") or {}
             expected = (startup.get("min"), startup.get("max"))
+            setup_state = (required_setup_state(move, table.commands[index])
+                           if args.include_non_standing else "standing")
             reading, attempt = {}, 0
             for attempt, dashes in enumerate((1, 2)):  # from a step in; closer on a retry
                 controller.press_practice_restart()
@@ -163,6 +252,11 @@ def main() -> int:
                     hold(controller, "dash_forward", 0.15, stop)
                     time.sleep(0.35)
                 time.sleep(0.4)
+                if setup_state and setup_state != "standing":
+                    for action, seconds in setup_actions_for_state(setup_state):
+                        if stop():
+                            break
+                        hold(controller, action, seconds, stop)
                 if not perform(controller, table, index, stop):
                     reading = {"error": "not sent"}
                     break
