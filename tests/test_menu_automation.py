@@ -9,7 +9,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from collect_characters import dialog_highlight, settled_reading, stage_hovered  # noqa: E402
-from t8_agent.live.menu_automation import NAME_BAND, _distance, _letters, read_name  # noqa: E402
+from t8_agent.live.menu_automation import (GRID_DX, GRID_ROWS, GRID_TILE_H, GRID_TILE_W, NAME_BAND,  # noqa: E402
+                                           CharacterSelect, _distance, _letters, p1_cursor_cell, read_name)
 
 
 def name_frame(text: str, side: int, body: bool = False) -> np.ndarray:
@@ -78,3 +79,77 @@ def test_dialog_and_stage_detectors():
     random_tile = frame.copy()
     cv2.rectangle(random_tile, (255, 705), (405, 799), (220, 40, 70), 6)  # just a red frame
     assert stage_hovered(random_tile) == "random"
+
+
+def _cursor_frame(row: int, col: int, text: str | None = None) -> np.ndarray:
+    """Synthetic 1080p RGB character-select frame with a pink P1 cursor on (row, col)."""
+    frame = name_frame(text, 1) if text else np.full((1080, 1920, 3), 30, np.uint8)
+    _, _, x0, y0 = GRID_ROWS[row]
+    x = int(round(x0 + col * GRID_DX))
+    cv2.rectangle(frame, (x, y0), (x + GRID_TILE_W - 1, y0 + GRID_TILE_H - 1), (225, 45, 95), 5)
+    return frame
+
+
+def test_distance_tolerates_small_width_jitter():
+    templates = templates_from(["heihachi", "devil-jin", "shaheen", "claudio"])
+    tpl, _ = templates["heihachi"]
+    # Simulate a 4-pixel width shrinkage from bounding-box height jitter
+    shrunk = cv2.resize(tpl, (tpl.shape[1] - 4, tpl.shape[0]), interpolation=cv2.INTER_LINEAR)
+    scores = {name: _distance(shrunk, None, img, cut) for name, (img, cut) in templates.items()}
+    best = min(scores, key=scores.get)
+    assert best == "heihachi" and scores[best] < 0.15
+
+
+def test_p1_cursor_cell_detects_grid_positions_including_random():
+    blank = np.full((1080, 1920, 3), 30, np.uint8)
+    assert p1_cursor_cell(blank) is None
+    for row, col in ((0, 5), (1, 0), (1, 7), (2, 6)):
+        assert p1_cursor_cell(_cursor_frame(row, col)) == (row, col)
+    # Also works at half resolution (resized internally)
+    small = cv2.resize(_cursor_frame(1, 7), (960, 540), interpolation=cv2.INTER_AREA)
+    assert p1_cursor_cell(small) == (1, 7)
+
+
+def test_character_select_grid_navigation_and_cache(monkeypatch):
+    # Minimal mock grid: Row 1 col 7 is RANDOM (no name); Row 2 is narrower (down from Row 1 col 0 stays on Row 1)
+    names = {(0, 3): "paul", (1, 2): "panda", (1, 7): None, (2, 5): "jack-8"}
+    templates = templates_from(["paul", "panda", "jack-8", "jin"])
+    pos = [1, 0]  # start on Row 1, Col 0 (an outer column above narrow Row 2)
+    presses: list[str] = []
+
+    def press(btn: str) -> None:
+        presses.append(btn)
+        r, c = pos
+        ncols = GRID_ROWS[r][1]
+        if btn == "right":
+            pos[1] = (c + 1) % ncols
+        elif btn == "left":
+            pos[1] = (c - 1) % ncols
+        elif btn == "down":
+            if r == 1 and c in (0, 14):
+                return  # blocked above narrow Row 2
+            nr = (r + 1) % 3
+            nc = min(c - 1, GRID_ROWS[nr][1] - 1) if (r == 1 and nr == 2) else min(c, GRID_ROWS[nr][1] - 1)
+            pos[0], pos[1] = nr, max(0, nc)
+        elif btn == "up":
+            nr = (r - 1) % 3
+            nc = min(c + 1, GRID_ROWS[nr][1] - 1) if (r == 2 and nr == 1) else min(c, GRID_ROWS[nr][1] - 1)
+            pos[0], pos[1] = nr, max(0, nc)
+
+    def grab() -> np.ndarray:
+        label = names.get((pos[0], pos[1]))
+        return _cursor_frame(pos[0], pos[1], label.upper() if label else None)
+
+    monkeypatch.setattr("t8_agent.live.menu_automation.load_templates", lambda: templates)
+    monkeypatch.setattr("t8_agent.live.menu_automation.time.sleep", lambda _s: None)
+    sel = CharacterSelect(None, press, grab)
+    assert sel.select("jack-8", 1, confirm=True) is True
+    assert tuple(pos) == (2, 5)
+    assert sel.known_cells.get("panda") == (1, 2)
+    assert sel.known_cells.get("jack-8") == (2, 5)
+
+    # Cached fast-path jump to "panda" should take far fewer presses than a full scan
+    presses.clear()
+    assert sel.select("panda", 1, confirm=True) is True
+    assert tuple(pos) == (1, 2)
+    assert len(presses) <= 10

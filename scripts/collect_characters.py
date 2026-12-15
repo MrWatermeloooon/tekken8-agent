@@ -38,7 +38,7 @@ from auto_calibrate_distance import fresh_frame, hold, readable  # noqa: E402
 from record_move_dataset import NON_ATTACKS, record  # noqa: E402
 from validate_moves import testable  # noqa: E402
 from t8_agent.io.pose_tracker import PoseFighterTracker  # noqa: E402
-from t8_agent.live.menu_automation import CharacterSelect, pad_presser  # noqa: E402
+from t8_agent.live.menu_automation import CharacterSelect, p1_cursor_cell, pad_presser  # noqa: E402
 from t8_agent.live.practice_readout import PracticeDistanceReader, PracticeLineReader, panel_crop  # noqa: E402
 
 ORDER = ("jin kazuya king paul law jack-8 lars xiaoyu nina leroy asuka lili bryan hwoarang claudio azucena "
@@ -179,9 +179,10 @@ class Collector:
             return "menu"
         p1 = self.select.hovered(1)[1] < 0.15
         p2 = self.select.hovered(2)[1] < 0.15
-        if p1 and p2:
+        p1_cell = p1_cursor_cell(frame) if frame is not None else None
+        if (p1 and p2) or (p2 and p1_cell is None):
             return "select_p2"
-        if p1:
+        if p1 or p1_cell is not None:
             return "select_p1"
         return "other"
 
@@ -252,18 +253,23 @@ class Collector:
         self.snapshot("no_character_select")
         return False
 
-    def load(self, character: str) -> bool:
+    def load(self, character: str) -> str:
         if not self.to_character_select():
             log(f"{character}: could not reach character select")
-            return False
+            return "failed"
         if not self.select.select(character, 1):
             log(f"{character}: not found on the grid")
             self.snapshot(f"{character}_not_found")
-            return False
+            return "failed"
         time.sleep(2.0)
+        if self.where() == "select_p1":
+            self.press("a", after=1.5)
+            if self.where() == "select_p1":
+                log(f"{character}: locked DLC (skipping)")
+                return "locked"
         if not self.select.select("azucena", 2):
             log(f"{character}: could not pick the P2 dummy")
-            return False
+            return "failed"
         # The stage select appears after a few seconds; pick Arena, right of Random.
         for _ in range(60):
             frame = self.grab()
@@ -277,14 +283,14 @@ class Collector:
         else:
             log(f"{character}: no stage select")
             self.snapshot(f"{character}_no_stage")
-            return False
+            return "failed"
         for _ in range(60):
             if self.in_fight():
-                return True
+                return "ok"
             time.sleep(1.0)
         log(f"{character}: Practice did not load")
         self.snapshot(f"{character}_no_practice")
-        return False
+        return "failed"
 
     # ---------------------------------------------------------------- moves
     def perform(self, table, index: int) -> tuple[dict, dict]:
@@ -405,10 +411,15 @@ def main() -> int:
     parser.add_argument("--reps", type=int, default=1)
     parser.add_argument("--delay", type=float, default=8, help="seconds for the new pad to register")
     parser.add_argument("--patch", default="3.02.02")
+    parser.add_argument("--reset-failures", action="store_true",
+                        help="clear previous failure/locked counts in progress.json while keeping done fighters")
     args = parser.parse_args()
     Path("runs/collect_characters").mkdir(parents=True, exist_ok=True)
     progress_path = Path("runs/collect_characters/progress.json")
     progress = json.loads(progress_path.read_text(encoding="utf-8")) if progress_path.exists() else {}
+    if args.reset_failures:
+        progress = {k: v for k, v in progress.items() if v.get("status") == "done"}
+        progress_path.write_text(json.dumps(progress, indent=1), encoding="utf-8")
     collector = Collector(args)
     time.sleep(args.delay)
     collector.press("start", after=2.0)  # answers the "Press Menu" prompt a new pad brings up
@@ -416,10 +427,15 @@ def main() -> int:
     try:
         for character in args.characters.split(","):
             state = progress.get(character, {})
-            if state.get("status") == "done" or state.get("failures", 0) >= 3:
+            if state.get("status") in ("done", "locked") or state.get("failures", 0) >= 3:
                 continue
             log(f"{character}: loading")
-            if not collector.load(character):
+            load_status = collector.load(character)
+            if load_status == "locked":
+                progress[character] = {"status": "locked"}
+                progress_path.write_text(json.dumps(progress, indent=1), encoding="utf-8")
+                continue
+            if load_status != "ok":
                 state["failures"] = state.get("failures", 0) + 1
                 progress[character] = state
                 progress_path.write_text(json.dumps(progress, indent=1), encoding="utf-8")

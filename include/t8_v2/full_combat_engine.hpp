@@ -107,6 +107,7 @@ struct FullHitSpec {
     bool spike = false;            // an airborne defender is slammed down, untechable
     bool unparryable = false;
     bool reversal_break = false;   // cannot be reversed
+    bool unblockable = false;      // cannot be blocked (e.g. ubl)
     double chip_damage = 0.0;      // recoverable damage dealt on block
     std::optional<double> heat_chip_damage;  // chip on block while the attacker is in Heat
     FullThrowBreak throw_break = FullThrowBreak::OneTwo;  // throws only
@@ -152,6 +153,9 @@ struct FullMoveSpec {
     bool requires_back_to_wall = false;         // "(Back to wall)."
     bool requires_back_turned = false;          // "BT." moves: from the user's own back-turned state
     bool requires_opponent_back_turned = false; // back throws
+    bool requires_opponent_wall_splat = false;  // "(Wall Splat)." / "(During Enemy wall stun)"
+    bool requires_opponent_grounded = false;    // "OTG." (grounded opponent)
+    bool requires_opponent_airborne = false;    // "(airborne)." (airborne opponent)
     bool requires_opponent_left_side = false;   // left throws: the opponent's left side is exposed
     bool requires_opponent_right_side = false;
     bool result_back_turned = false;            // ends back-turned ("r20 BT")

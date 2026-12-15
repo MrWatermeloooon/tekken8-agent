@@ -44,6 +44,8 @@ def main() -> int:
     parser.add_argument("--controlled-character", default=None,
                         help="Roster slug of the fighter this runtime controls; required for --agent full-move.")
     parser.add_argument("--validation-root", default="data/validation")
+    parser.add_argument("--move-recognizer", default="models/move_recognizer.pt",
+                        help="Path to pose-based opponent-move recognizer (.pt); pass 'none' to disable.")
     parser.add_argument("--allow-unvalidated", action="store_true",
                         help="Dry run only: load a full-move checkpoint whose character gate has not passed.")
     parser.add_argument("--auto-facing", dest="auto_facing", action="store_true", default=True,
@@ -140,6 +142,7 @@ def main() -> int:
     move_catalog = ledger = None
     own_tracker = heat_estimate = rage_estimate = None
     hud_tracker = None
+    move_recognizer = None
     moves_by_id: dict = {}
     if args.agent == "full-move":
         from t8_agent.live.full_move import FullMovePolicy, verify_full_move_checkpoint
@@ -175,10 +178,17 @@ def main() -> int:
                                                         args.controlled_character))
         heat_estimate = HeatEstimate(HudGauge.from_config(backend.config, f"p{args.player}_heat_gauge"))
         rage_estimate = RageEstimate(float(backend.config.get("rage_health_fraction", 0.25)))
+        rec_arg = str(args.move_recognizer or "").strip()
+        if rec_arg and rec_arg.lower() != "none" and Path(rec_arg).exists():
+            from t8_agent.live.move_recognizer import LiveMoveRecognizer
+            move_recognizer = LiveMoveRecognizer(
+                rec_arg, threshold=float(backend.config.get("attack_cue_threshold", 0.5)))
         print(f"controlled_character={args.controlled_character} candidates={len(table)} "
               f"own_state=tracked from sent commands, heat="
               f"{'HUD gauge' if heat_estimate.gauge else 'unknown (calibrate p' + str(args.player) + '_heat_gauge)'}, "
-              "rage=health threshold (provisional), opponent move=unknown", flush=True)
+              f"rage=health threshold (provisional), "
+              f"opponent move={'recognizer (' + rec_arg + ')' if move_recognizer else 'attack cue only'}",
+              flush=True)
     recorder = None
     if args.replay:
         recorder = ReplayRecorder(args.replay, metadata={
@@ -208,6 +218,8 @@ def main() -> int:
             own_tracker.reset_round()
             heat_estimate.reset_round()
             hud_tracker.reset_round()
+            if move_recognizer is not None:
+                move_recognizer.reset_round()
         agent.reset_episode()
         estimator.reset_episode()
         if learned_estimator is not None:
@@ -343,12 +355,16 @@ def main() -> int:
                 candidate_mask = live_legal_mask(full_move.table, move_catalog, observed,
                                                  ledger=ledger, require_validated=not args.allow_unvalidated)
                 own_key, other_key = ("p1_posture", "p2_posture") if args.player == 1 else ("p2_posture", "p1_posture")
+                opp_kp_key = "p2_keypoints" if args.player == 1 else "p1_keypoints"
+                opp_face_right = (not p1_is_on_left(current_facing)) if args.player == 1 else p1_is_on_left(current_facing)
+                opp_move = (move_recognizer.update(raw.get(opp_kp_key), face_right=opp_face_right)
+                            if move_recognizer is not None else None)
                 choice = full_move.act(screen_full_move_observation(
                     estimate, observed, player=args.player, own_character=controlled_id,
                     opponent_character=opponent_id,
                     attack_cue_threshold=float(backend.config.get("attack_cue_threshold", 0.5)),
                     noise_levels=full_move_noise, own_pose=raw.get(own_key), opponent_pose=raw.get(other_key),
-                    own_move=own_tracker.move_progress(now),
+                    own_move=own_tracker.move_progress(now), opponent_move=opp_move,
                     hud=hud_tracker.update(backend.last_frame) if backend.last_frame is not None else None),
                     candidate_mask)
                 candidate = full_move.table.stable_ids[choice]

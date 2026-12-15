@@ -236,6 +236,7 @@ def screen_full_move_observation(estimate, observed: ObservedMoveState, *, playe
                                  noise_levels: tuple[float, float, float] | None = None,
                                  own_pose: str | None = None, opponent_pose: str | None = None,
                                  own_move: tuple[bool, float] = (False, 0.0),
+                                 opponent_move=None,
                                  rage_threshold: float = 0.25, hud=None) -> np.ndarray:
     """A full-move observation (the 148-feature layout: 64 state features, then one-hot
     roster ids of the fighter and the opponent) built from screen estimates and the own-state
@@ -243,15 +244,14 @@ def screen_full_move_observation(estimate, observed: ObservedMoveState, *, playe
 
     It fills exactly the features a --screen-observation checkpoint trains on
     (full_core::kScreenViewFeatures in include/t8_v2/full_move_contract.hpp, which
-    tests/test_screen_full_move.py checks against this function): HUD health, distance, own
-    standing/crouching, can act, Heat, Rage, stance, and the opponent's attack cue; since v4
-    both fighters' postures from the pose model (own_pose / opponent_pose: standing, crouching,
-    airborne, grounded; the tracker's posture when the pose is unknown), the move the fighter
-    sent and the frames left of it (own_move, from OwnStateTracker.move_progress), and the
-    opponent's Rage by its health; with ``hud`` (a t8_agent.live.hud_reader.HudReading), both
-    recoverable health bars and the health bars from the HUD reader (Heat is not read: its
-    gauges misread during hit flashes and Heat activation). Everything else is
-    0, as in that training. A privileged
+    tests/test_screen_full_move.py checks against this function): HUD health and recoverable
+    health (0-3), distance (4), both fighters' postures from the pose model (own 8-11, opponent
+    14-17; the tracker's posture when the pose is unknown), can act (24), own/opponent Rage
+    (29, 32), own stance (33, 34), opponent incoming move from the pose move recognizer
+    (``opponent_move``: attacking 50, hit level high/mid/low/throw 51-54, frames to hit / 30 in
+    55; falls back to the raw attack cue in 50 when ``opponent_move`` is None), own move in
+    progress and frames left (58, 59), and bias (63). Everything else is 0, as in training.
+    Heat is not read: its gauges misread during hit flashes and Heat activation. A privileged
     checkpoint has never seen this input distribution, so it is for dry runs only.
 
     noise_levels (position sigma in metres, detection error rate, input latency in frames, from
@@ -287,9 +287,17 @@ def screen_full_move_observation(estimate, observed: ObservedMoveState, *, playe
         vector[33] = 1.0
         if stance_index is not None:
             vector[34] = (stance_index + 1) / (stance_count + 1)
-    # The opponent's attack cue (the simulator's "opponent attacking", seen after the perception delay).
-    opponent_attack = estimate.p2_attack_likelihood if player == 1 else estimate.p1_attack_likelihood
-    vector[50] = 1.0 if opponent_attack >= attack_cue_threshold else 0.0
+    # The opponent's incoming move (50 attacking, 51-54 high/mid/low/throw, 55 frames to hit / 30).
+    if opponent_move is not None:
+        if opponent_move.attacking:
+            vector[50] = 1.0
+            levels = {"high": 0, "mid": 1, "low": 2, "throw": 3}
+            if opponent_move.level in levels:
+                vector[51 + levels[opponent_move.level]] = 1.0
+            vector[55] = min(1.0, max(0.0, float(opponent_move.frames_to_hit) / 30.0))
+    else:
+        opponent_attack = estimate.p2_attack_likelihood if player == 1 else estimate.p1_attack_likelihood
+        vector[50] = 1.0 if opponent_attack >= attack_cue_threshold else 0.0
     vector[63] = 1.0
     if own_character is not None and 0 <= own_character < ROSTER_SIZE:
         vector[FULL_MOVE_STATE_FEATURES + own_character] = 1.0

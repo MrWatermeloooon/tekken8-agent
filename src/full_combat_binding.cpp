@@ -103,6 +103,7 @@ std::vector<FullBindingRow> load_full_combat_bindings(const std::filesystem::pat
     if (!input) throw std::runtime_error("could not open full combat bindings: " + path.string());
     std::string line;
     if (!std::getline(input, line)) throw std::runtime_error("empty full combat bindings: " + path.string());
+    if (!line.empty() && line.back() == '\r') line.pop_back();
     const auto header = split_csv_line(line);
     std::unordered_map<std::string, std::size_t> column;
     for (std::size_t index = 0; index < header.size(); ++index) column[header[index]] = index;
@@ -411,11 +412,16 @@ std::vector<FullBoundMove> bind_full_combat_moves(
         bool opponent_back_turned = false;
         bool opponent_left = false;
         bool opponent_right = false;
+        bool opponent_wall_splat = false;
+        bool opponent_grounded = false;
+        bool opponent_airborne = false;
         for (const auto& situation : row.situations) {
             if (situation == "BACK_TO_WALL") back_to_wall = true;
             else if (situation == "OPPONENT_BACK_TURNED") opponent_back_turned = true;
             else if (situation == "OPPONENT_LEFT_SIDE") opponent_left = true;
             else if (situation == "OPPONENT_RIGHT_SIDE") opponent_right = true;
+            else if (situation == "OPPONENT_WALL_STUN" || situation == "OPPONENT_WALL_SPLAT") opponent_wall_splat = true;
+            else if (situation == "OTG") opponent_grounded = true;
             else blockers.push_back("situational requirement not modeled: " + situation);
         }
         if (!row.automatic_transition.empty()) {
@@ -451,11 +457,21 @@ std::vector<FullBoundMove> bind_full_combat_moves(
         else if (row.throw_break == "none") throw_break = FullThrowBreak::None;
 
         std::vector<FullHitLevel> levels;
+        std::vector<bool> hit_unblockable;
         for (const auto& text : row.hit_levels) {
             if (stance_entry && text == "sp") continue;
+            if (text == "ubl") {
+                levels.push_back(FullHitLevel::Low);
+                hit_unblockable.push_back(true);
+                continue;
+            }
             const auto level = hit_level(text);
-            if (level) levels.push_back(*level);
-            else blockers.push_back("unsupported hit level: " + text);
+            if (level) {
+                levels.push_back(*level);
+                hit_unblockable.push_back(false);
+            } else {
+                blockers.push_back("unsupported hit level: " + text);
+            }
         }
         std::vector<double> damages = row.damages;
         double attack_throw_damage = row.attack_throw_damage.value_or(0.0);
@@ -617,6 +633,8 @@ std::vector<FullBoundMove> bind_full_combat_moves(
         std::vector<std::string> stances;
         for (const auto& stance : row.stances) {
             if (stance == "BT") requires_back_turned = true;  // the user's own back-turned state
+            else if (stance == "OTG") opponent_grounded = true;  // grounded opponent
+            else if (stance == "(AIRBORNE)") opponent_airborne = true;  // airborne opponent
             else stances.push_back(stance);
         }
         // A stance chain ("NSS.KIN.f+1+2", "MD1.HSP.b+4", "LTG.KNK.4,1+2"): the move is done from the
@@ -684,6 +702,7 @@ std::vector<FullBoundMove> bind_full_combat_moves(
             if (throw_break) hit.throw_break = *throw_break;
             hit.unparryable = row.unparryable;
             hit.reversal_break = row.reversal_break;
+            hit.unblockable = index < hit_unblockable.size() && hit_unblockable[index];
             hit.spike = last && row.spike;
             hit.tornado = last && row.tornado;
             hit.wall_break = last && row.wall_break;
@@ -718,6 +737,9 @@ std::vector<FullBoundMove> bind_full_combat_moves(
         spec.requires_opponent_back_turned = opponent_back_turned;
         spec.requires_opponent_left_side = opponent_left;
         spec.requires_opponent_right_side = opponent_right;
+        spec.requires_opponent_wall_splat = opponent_wall_splat;
+        spec.requires_opponent_grounded = opponent_grounded;
+        spec.requires_opponent_airborne = opponent_airborne;
         spec.result_back_turned = row.result_back_turned;
         spec.back_turned_hit_advantage = row.back_turned_hit_advantage;
         spec.back_turned_hit_effect = hit_effect(row.back_turned_hit_effect);

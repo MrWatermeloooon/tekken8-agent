@@ -6,10 +6,14 @@ import re
 
 import numpy as np
 
+from t8_agent.live.hud_reader import HudReading
+from t8_agent.live.move_recognizer import (
+    JOINTS, LEVELS, SEQUENCE_CHANNELS, WINDOW, LiveMoveRecognizer, MovePrediction,
+    Recognizer, TemporalRecognizer, features, normalize, sequence_features,
+)
 from t8_agent.live.own_state import (
     ObservedMoveState, OwnStateTracker, load_move_timings, screen_full_move_observation,
 )
-from t8_agent.live.hud_reader import HudReading
 from t8_agent.vision.temporal import VisualEstimate
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -38,14 +42,18 @@ def test_live_features_are_exactly_the_screen_view():
     # model reports for both fighters, a move in progress, the opponent in Rage): the filled
     # state features must be the training screen view, all of it.
     filled: set[int] = set()
-    for own_pose, opponent_pose in (("standing", "crouching"), ("crouching", "standing"),
-                                    ("airborne", "grounded"), ("grounded", "airborne")):
+    for (own_pose, opponent_pose), level in zip(
+        (("standing", "crouching"), ("crouching", "standing"), ("airborne", "grounded"), ("grounded", "airborne")),
+        LEVELS,
+    ):
         observed = ObservedMoveState(busy=False, posture="standing", stance="IZU", heat=True, rage=True)
         hud = HudReading(p1_health=0.7, p1_recoverable=0.1, p2_health=0.2, p2_recoverable=0.15,
                          p1_heat=0.5 if own_pose in ("standing", "airborne") else 1.0, p2_heat=0.5)
+        opp_move = MovePrediction(attacking=True, attack_prob=0.9, level=level, frames_to_hit=15.0)
         vector = screen_full_move_observation(estimate(p2_health_ratio=0.2), observed, player=1, own_character=3,
                                               opponent_character=31, stance_index=0, own_pose=own_pose,
-                                              opponent_pose=opponent_pose, own_move=(True, 20.0), hud=hud)
+                                              opponent_pose=opponent_pose, own_move=(True, 20.0),
+                                              opponent_move=opp_move, hud=hud)
         new = {int(index) for index in np.flatnonzero(vector[:64])}
         assert new <= allowed, f"live fills features training never sees: {sorted(new - allowed)}"
         filled |= new
@@ -94,3 +102,99 @@ def test_hud_fills_health_and_recoverable_health():
     vector = screen_full_move_observation(estimate(), ObservedMoveState(busy=False, posture="standing"), player=1, hud=hud)
     assert [round(float(v), 3) for v in vector[0:4]] == [0.8, 0.6, 0.1, 0.2]
     assert vector[26] == vector[27] == vector[28] == vector[31] == 0.0, "Heat is not read from the screen yet"
+
+
+def test_opponent_move_prediction_fills_features_50_to_55():
+    observed = ObservedMoveState(busy=False, posture="standing")
+    for idx, level in enumerate(LEVELS):
+        pred = MovePrediction(attacking=True, attack_prob=0.85, level=level, frames_to_hit=12.0)
+        vec = screen_full_move_observation(estimate(), observed, player=1, opponent_move=pred)
+        assert vec[50] == 1.0
+        assert vec[51 + idx] == 1.0 and vec[51:55].sum() == 1.0
+        assert abs(vec[55] - 12.0 / 30.0) < 1e-6
+        assert vec[56] == 0.0 and vec[57] == 0.0
+    idle = screen_full_move_observation(estimate(), observed, player=1, opponent_move=MovePrediction(attacking=False))
+    assert np.all(idle[50:58] == 0.0)
+
+
+def test_live_move_recognizer_buffers_and_predicts(tmp_path):
+    import torch
+
+    inputs = features(normalize(np.ones((WINDOW, JOINTS, 3), dtype=np.float32), True)).shape[0]
+    model = Recognizer(inputs, dropout=0.0, hidden=32)
+    with torch.no_grad():
+        for param in model.parameters():
+            param.zero_()
+        model.attack.bias.fill_(4.0)      # sigmoid(4) > 0.98
+        model.level.bias.copy_(torch.tensor([0.0, 0.0, 5.0, 0.0]))  # low
+        model.timing.bias.fill_(0.5)      # 15 frames
+    ckpt = tmp_path / "recognizer.pt"
+    torch.save({
+        "state": model.state_dict(),
+        "mean": torch.zeros(inputs),
+        "std": torch.ones(inputs),
+        "inputs": inputs,
+        "window": WINDOW,
+        "levels": LEVELS,
+    }, ckpt)
+
+    rec = LiveMoveRecognizer(ckpt, threshold=0.5)
+    kp = np.zeros((JOINTS, 3), dtype=np.float32)
+    kp[:, 1] = np.linspace(100.0, 400.0, JOINTS)
+    kp[:, 2] = 0.9
+    # First WINDOW - 1 frames return idle (buffer warming up)
+    for _ in range(WINDOW - 1):
+        assert rec.update(kp, face_right=False).attacking is False
+    pred = rec.update(kp, face_right=False)
+    assert pred.attacking is True
+    assert pred.attack_prob > 0.95
+    assert pred.level == "low"
+    assert abs(pred.frames_to_hit - 15.0) < 1e-3
+
+    rec.reset_round()
+    assert rec.update(kp, face_right=True).attacking is False
+
+    # Also verify real models/move_recognizer.pt loads cleanly if present on disk
+    real_model = REPO_ROOT / "models" / "move_recognizer.pt"
+    if real_model.exists():
+        real_rec = LiveMoveRecognizer(real_model)
+        for _ in range(WINDOW):
+            out = real_rec.update(kp, face_right=False)
+        assert 0.0 <= out.attack_prob <= 1.0 and out.frames_to_hit >= 0.0
+
+
+def test_live_move_recognizer_tcn_buffers_and_predicts(tmp_path):
+    import torch
+
+    raw_seq = np.ones((WINDOW, JOINTS, 3), dtype=np.float32)
+    assert sequence_features(raw_seq, face_right=True).shape == (SEQUENCE_CHANNELS, WINDOW)
+    model = TemporalRecognizer(SEQUENCE_CHANNELS, dropout=0.0, hidden=32)
+    with torch.no_grad():
+        for param in model.parameters():
+            param.zero_()
+        model.attack.bias.fill_(4.0)
+        model.level.bias.copy_(torch.tensor([0.0, 5.0, 0.0, 0.0]))  # mid
+        model.timing.bias.fill_(0.4)  # 12 frames
+    ckpt = tmp_path / "recognizer_tcn.pt"
+    torch.save({
+        "arch": "tcn",
+        "hidden": 32,
+        "channels": SEQUENCE_CHANNELS,
+        "inputs": SEQUENCE_CHANNELS,
+        "state": model.state_dict(),
+        "mean": torch.zeros(SEQUENCE_CHANNELS),
+        "std": torch.ones(SEQUENCE_CHANNELS),
+        "window": WINDOW,
+        "levels": LEVELS,
+    }, ckpt)
+
+    rec = LiveMoveRecognizer(ckpt, threshold=0.5)
+    kp = np.zeros((JOINTS, 3), dtype=np.float32)
+    kp[:, 1] = np.linspace(100.0, 400.0, JOINTS)
+    kp[:, 2] = 0.9
+    for _ in range(WINDOW - 1):
+        assert rec.update(kp, face_right=False).attacking is False
+    pred = rec.update(kp, face_right=False)
+    assert pred.attacking is True
+    assert pred.level == "mid"
+    assert abs(pred.frames_to_hit - 12.0) < 1e-3

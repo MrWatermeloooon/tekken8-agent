@@ -50,12 +50,12 @@ modes, from screen capture through a virtual controller.
 
 | Part | State |
 |---|---|
-| Move data | 6,393 moves for 41 fighters (Bob has no source data). About 98.5% bind to the engine; the 96 that don't are listed by `t8_v2_full_move_inspect --all --list-unbound`. |
-| Combat engine | Launches, juggles, walls, floors, scaling, Heat, Rage, armor, crushes, parries, throws and throw breaks, recoverable health, stances and back-turned states. Much geometry (range, tracking, active frames) still uses stand-in values. |
-| Training | Main run: 44.4B steps, about 575K steps/s on an RTX 5070 Ti, screen-only observation with live noise (`full-move-screen-noise-151-v4`). |
-| Practice validation | 925 moves confirmed in the game (startup and damage) for 12 fighters: Jun, Jin, Kazuya, King, Paul, Law, Lars, Xiaoyu, Leroy, Asuka, Lili, Bryan. |
+| Move data | 6,393 moves for 41 fighters (Bob has no source data). About 98.6% bind to the engine; the 89 that don't are listed by `t8_v2_full_move_inspect --all --list-unbound`. |
+| Combat engine | Launches, juggles, walls, floors, scaling, Heat, Rage, armor, crushes, parries, throws and throw breaks, recoverable health, stances, back-turned states, opponent-posture gates (`OTG`, wall-splat, airborne), and unblockable lows (`ubl`). Much geometry (range, tracking, active frames) still uses stand-in values. |
+| Training | Main v4 run: 44.4B steps, about 575K steps/s on an RTX 5070 Ti, screen-only observation with live noise (`full-move-screen-noise-151-v4`). Screen contract `v5` (`full-move-screen-noise-151-v5`) now exposes opponent-move features 50–55 for retraining. |
+| Practice validation | Base-roster validation in progress across all 32 playable fighters (12 initial fighters + live collection running for the remaining 20; 10 unowned DLC fighters are auto-skipped). |
 | Live perception | Pose tracking, posture, health and recoverable health work. Distance is calibrated to 0.28 m RMS. The Heat gauge read is unreliable and is not used. |
-| Opponent-move recognizer | First version: predicts an incoming attack, its height and its timing from the opponent's pose. On moves it never saw: recall 0.84, precision 0.72, level accuracy 0.58, timing error about 6 frames. Not yet part of the policy's input. |
+| Opponent-move recognizer | Temporal 1D-CNN (`TemporalRecognizer`, 138 skeletal motion channels including root lunge/hip-drop) wired into live screen observation features 50–55 (`LiveMoveRecognizer`). On 12 fighters (unseen moves): attack recall 0.92, timing MAE 5.6 frames; ready to retrain on all 32 base-roster fighters once collection finishes. |
 | Full matches in the real game | Not done yet. |
 
 ### What the experiments showed
@@ -80,8 +80,9 @@ head-to-head in the simulator over several seeds.
 |---|---|
 | `include/t8_v2/`, `src/*.cpp`, `src/*.cu` | Combat engine, CUDA simulator, PPO, trainers, arena, inspect tool, T8Train launcher |
 | `src/t8_agent/moves/` | Move compiler, command-notation parser, legality, validation and provenance |
-| `src/t8_agent/live/` | Live runtime: observation builder, Practice panel and HUD readers, menu automation |
+| `src/t8_agent/live/` | Live runtime: observation builder, move recognizer, Practice panel and HUD readers, menu automation |
 | `src/t8_agent/io/` | Screen capture, pose tracker, virtual-controller backends (Windows and Linux) |
+| `config/`, `contracts/` | Live screen calibration example (`live_screen.example.yaml`) and contract fixtures |
 | `data/characters/` | Saved move sources per fighter |
 | `data/generated/` | Compiled catalog, engine bindings, stances and candidate lists |
 | `data/character_modules/` | Stance and resource state machines per fighter |
@@ -96,25 +97,46 @@ head-to-head in the simulator over several seeds.
 - NVIDIA GPU and CUDA Toolkit 12.8+ (13.x tested; Blackwell needs 12.8+)
 - CMake 3.24+ and Python 3.10+
 
-For live play you also need Tekken 8 and the ViGEmBus driver. The live Python packages (DXcam,
-OpenCV, `keyboard`, `vgamepad`, PyTorch) install with the `live` extra. The pose model
-(YOLOv8n-pose through `ultralytics`) is downloaded separately into `models/`.
+For live play you also need Tekken 8 and the ViGEmBus driver (Windows) or `uinput` access (Linux).
+Install Python live packages with `.[live]` on Windows (`dxcam`, `opencv-python`, `keyboard`,
+`vgamepad`, `torch`) or `.[live-linux]` on Linux (`evdev`, `mss`, `opencv-python`, `keyboard`,
+`torch`). The desktop visualizers and headless visualizer test also require `pygame`, and pose
+tracking requires `ultralytics` with `models/yolov8n-pose.pt` downloaded into `models/`. Pretrained
+`.t8ppo` checkpoints and `models/` weights are gitignored and not bundled in this repository.
 
 ## Build and test
 
+Create `.venv` **before** configuring CMake so CTest detects `pytest` and registers the Python and
+visualizer tests.
+
+**Windows (PowerShell):**
 ```powershell
-cmake -S . -B build-gpu -A x64 -DCMAKE_CUDA_ARCHITECTURES=120
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install --upgrade pip
+.venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+.venv\Scripts\python.exe -m pip install -e ".[dev,live]" pygame ultralytics
+
+cmake -S . -B build-gpu -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build build-gpu --config Release --parallel
-python -m pip install -e ".[dev]"
-```
-
-Use the architecture of your GPU (120 is the RTX 50 series). Without CUDA,
-`-DT8_V2_ENABLE_CUDA=OFF` builds and tests only the CPU parts.
-
-```powershell
 ctest --test-dir build-gpu -C Release --output-on-failure
-python -m pytest tests -q
+.venv\Scripts\python.exe -m pytest tests -q
 ```
+
+**Linux:**
+```bash
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -e ".[dev]" pygame
+
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="89-real;120"
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+.venv/bin/python -m pytest tests -q
+```
+
+Use the architecture of your GPU (`120` is the RTX 50 series). Without CUDA,
+`-DT8_V2_ENABLE_CUDA=OFF` builds and tests only the CPU parts. If you compiled with CUDA on a
+machine without a GPU, run `ctest --test-dir build-gpu -C Release -LE gpu --output-on-failure`.
 
 `run_all_tests.bat` runs everything that doesn't need the game, one step after another: build,
 C++ and Python tests, CPU-only build, data reproducibility, Compute Sanitizer and training smokes.
@@ -124,8 +146,9 @@ CTest label `gpu`.
 ## Training
 
 Run `T8Train.exe` from the repository root. On first run it writes `training.ini`, then trains
-one policy for all fighters in `runs/train_all`. It resumes automatically, keeps the PC awake and
-shows a live report. Keys while it runs:
+one policy for all fighters in `runs/train_all`. It resumes automatically, keeps the PC awake,
+writes `runs/train_all/launcher.log`, and serves a live HTML dashboard at
+`runs/train_all/dashboard.html`. Keys while it runs:
 
 | Key | Action |
 |---|---|
@@ -170,6 +193,21 @@ build-gpu\Release\t8_v2_full_move_inspect.exe --all --blockers
 Scripted bots are no longer a useful benchmark, because trained policies beat every tier almost
 100% of the time. Strength is measured head-to-head in the arena across several seeds.
 
+Throughput benchmarks (`t8_v2_full_move_benchmark`, `t8_v2_training_benchmark`,
+`t8_v2_gpu_benchmark`) are built in `build-gpu\Release\` and can also be run via
+`python tools\run_isolated_benchmarks.py`.
+
+## Move data & patch updates
+
+After editing or fetching updated character frame data (for a Tekken 8 patch), rebuild the
+generated catalog and engine bindings (CI verifies reproducibility against `data/generated/`):
+
+```powershell
+python tools\patch_update.py jun --fetch --apply      # diff & apply an upstream patch snapshot
+python tools\compile_full_move_catalog.py             # rebuild data/generated/full_move_catalog.*
+python tools\export_full_combat_bindings.py           # rebuild data/generated/full_combat_bindings.csv
+```
+
 ## Visualizers
 
 ```powershell
@@ -179,34 +217,40 @@ network_visualizer.bat
 
 `visualizer.py` opens a desktop window where the champion fights itself across random matchups.
 It shows a Tekken-style HUD, the move names and frame data, and the policy's top choices with
-their probabilities.
+their probabilities. Keys: `Space` pause, `1/2/3` speed, `N` next match, `G` greedy/sampled,
+`P` policy overlay, `Esc` quit.
 
 `network_visualizer.bat` shows the policy as a classic node-and-edge network, lit up by each real
-decision. It reloads automatically when a new champion appears.
+decision. It reloads automatically when a new champion appears. Keys: `W` live/weights, `Space`
+pause, `N` next matchup, `Esc` quit.
 
 ## Real game (offline only)
 
 Start Tekken 8 in Practice mode and unplug your own controller; the virtual pad takes over.
+Copy `config/live_screen.example.yaml` to `config/live_screen.yaml` and calibrate screen regions
+first (with `scripts/calibrate_live_screen.py` and `scripts/controller_calibration.py`).
 
 ```powershell
-python -m pip install -e ".[live]"
-python scripts\check_live_setup.py
-python scripts\auto_calibrate_distance.py --write-config  # fits screen distance to the Practice readout
-python scripts\validate_moves.py --character jun --write-ledger
-python scripts\collect_characters.py                      # every fighter: validation + pose recordings
-python tools\train_move_recognizer.py                     # opponent-move recognizer from the recordings
-python scripts\live_vision_play.py --dry-run --agent full-move `
-  --ppo-checkpoint runs\train_all\champion\update_20504.t8ppo --controlled-character jun
+.venv\Scripts\python.exe scripts\check_live_setup.py
+.venv\Scripts\python.exe scripts\auto_calibrate_distance.py --write-config  # fits screen distance to Practice readout
+.venv\Scripts\python.exe scripts\validate_moves.py --character jun --write-ledger
+.venv\Scripts\python.exe scripts\collect_characters.py                      # every fighter: validation + pose recordings
+.venv\Scripts\python.exe tools\train_move_recognizer.py                     # train TCN opponent-move recognizer
+.venv\Scripts\python.exe scripts\live_vision_play.py --dry-run --allow-unvalidated --agent full-move `
+  --ppo-checkpoint <path-to-checkpoint.t8ppo> --move-recognizer models\move_recognizer.pt `
+  --controlled-character jun
 ```
 
 - `validate_moves.py` performs each move against the dummy and checks the Practice panel's startup
   and damage against the data. Matching moves are written to `data/validation/`.
-- `collect_characters.py` switches fighters through the pause menu by reading the names on the
-  select screen. For each fighter it validates the moves and records both fighters' pose skeletons.
-  Progress is kept, so a stopped run resumes where it left off.
-- `live_vision_play.py` refuses checkpoints whose fighter hasn't passed validation, except in
-  `--dry-run`. In the game, `F8` pauses or resumes controller output and `F7` flips facing. Output
-  stops on its own whenever fresh frames stop arriving.
+- `collect_characters.py` switches fighters through the pause menu using grid-cursor detection and
+  name templates (automatically skipping locked DLC slots). For each fighter it validates moves and
+  records both fighters' pose skeletons. Progress is kept in `runs/collect_characters/progress.json`
+  so a stopped run resumes where it left off (`--reset-failures` retries prior failures).
+- `live_vision_play.py` refuses checkpoints whose fighter hasn't passed validation unless both
+  `--dry-run` and `--allow-unvalidated` are passed. In the game, `F8` pauses or resumes controller
+  output, `F7` flips facing, and `F6` resets live history. Output stops on its own whenever fresh
+  frames stop arriving.
 
 Screen regions are set in `config/live_screen.yaml`; `config/live_screen.example.yaml` documents
 every key.
@@ -215,15 +259,18 @@ every key.
 
 - **Move geometry is provisional.** Range, tracking, active frames and some recovery are stand-in
   values. Engine-wide constants (scaling, Heat duration, juggle timing) are not measured yet.
-- **Practice validation covers 12 fighters** and only moves done from a standing start. Stance,
-  crouch, Heat, Rage and sidestep moves need the controller to set up the state first.
-- **The overnight collector got stuck** at character select after Bryan. The remaining 29 fighters
-  still need that navigation fixed and a rerun.
-- **The opponent-move recognizer** was trained on two fighters. It needs the full dataset, then to
-  be wired into the screen observation (features 50-57), followed by a retrain.
-- **The engine holds one stance at a time.** Moves that need a mode and a stance together
-  (Yoshimitsu's NSS.KIN, Heihachi's Warrior Instinct versions) are not used. Counter-hit-only and
-  airborne-only follow-ups are not modeled either.
+- **Practice validation covers standing-start moves only.** Stance, crouch, while-standing (`WS`),
+  Heat, Rage and sidestep moves need the controller to set up the prerequisite state first. Unowned
+  DLC fighters (10 of 42) cannot be validated locally.
+- **Retrain recognizer + v5 policy.** Once the 32-fighter base-roster collection finishes, retrain
+  `models/move_recognizer.pt` on all 32 fighters and train a `v5` screen-observation policy
+  (`full-move-screen-noise-151-v5`) that uses opponent-move features 50–55.
+- **Heat gauge perception.** Live Heat gauge reading (`hud_reader.py`) still misreads during hit
+  flashes and Heat activation and remains disabled.
+- **Remaining engine edge cases (89 unbound moves).** The engine holds one stance at a time
+  (blocking 8 compound mode+stance moves like Yoshimitsu's `NSS.KIN` and Heihachi's Warrior
+  Instinct variants); counter-hit-only follow-ups, landing/running states, and variable chain-throw
+  breaks are not modeled yet, and Bob has no frame-data source.
 - **Full real-game matches** against the CPU and in local versus are the next milestone.
 
 ## Author

@@ -74,29 +74,86 @@ def _letters(crop_bgr: np.ndarray, side: str, anchor: float) -> tuple[np.ndarray
     return image, (far if at_edge or blocked else None)
 
 
+# The character-select portrait grid (1920x1080): (row_index, num_cols, x0, y0).
+# Rows 0 and 1 have 15 columns; Row 2 has 13 columns, indented by 1 column on each side.
+GRID_ROWS: tuple[tuple[int, int, int, int], ...] = (
+    (0, 15, 432, 631),
+    (1, 15, 432, 724),
+    (2, 13, 502, 817),
+)
+GRID_DX = 69.85
+GRID_TILE_W = 76
+GRID_TILE_H = 90
+
+
+def p1_cursor_cell(frame_rgb: np.ndarray) -> tuple[int, int] | None:
+    """Returns (row, col) of the P1 pink/red cursor box on the character-select grid, or None
+    when the frame is not showing the P1 character-select cursor (works even on Random or locked
+    DLC tiles where no readable character name appears)."""
+    if frame_rgb is None or frame_rgb.ndim != 3 or frame_rgb.shape[2] < 3:
+        return None
+    if frame_rgb.shape[1] != 1920 or frame_rgb.shape[0] != 1080:
+        frame_rgb = cv2.resize(frame_rgb, (1920, 1080), interpolation=cv2.INTER_LINEAR)
+    r = frame_rgb[..., 0].astype(int)
+    g = frame_rgb[..., 1].astype(int)
+    b = frame_rgb[..., 2].astype(int)
+    pink = (r > 170) & (r - g > 90) & (r - b > 30)
+    ring = np.zeros((GRID_TILE_H, GRID_TILE_W), dtype=bool)
+    ring[:6, :] = True
+    ring[-6:, :] = True
+    ring[:, :6] = True
+    ring[:, -6:] = True
+    best_score, best_cell = -1.0, (0, 0)
+    second_score = -1.0
+    for row_idx, ncols, x0, y0 in GRID_ROWS:
+        for col in range(ncols):
+            x = int(round(x0 + col * GRID_DX))
+            patch = pink[y0:y0 + GRID_TILE_H, x:x + GRID_TILE_W]
+            score = float(patch[ring].mean())
+            if score > best_score:
+                second_score = best_score
+                best_score = score
+                best_cell = (row_idx, col)
+            elif score > second_score:
+                second_score = score
+    if best_score >= 0.30 and best_score >= max(0.0, second_score) * 1.6:
+        return best_cell
+    return None
+
+
 def _distance(query: np.ndarray, query_cut: str | None, template: np.ndarray, template_cut: str | None) -> float:
     """Mean difference over the overlap, aligned on the side neither image is cut on, plus the
     width mismatch. A cut image only has to be no wider than the other, and a cut query must
     show at least 70% of the name (a short prefix such as "LE" fits several names)."""
     if query_cut and template_cut and query_cut != template_cut:
         return 1.0
-    width = min(query.shape[1], template.shape[1])
-    cut = query_cut or template_cut
-    if cut == "right":
-        a, b = query[:, :width], template[:, :width]
-    else:
-        a, b = query[:, -width:], template[:, -width:]
-    shape = float(np.abs(a - b).mean())
     wq, wt = query.shape[1], template.shape[1]
+    cut = query_cut or template_cut
+    if not cut:
+        # Uncut images: compare at template width so 1-2 px height/width jitter doesn't misalign
+        # every letter stroke, while still penalising genuine width mismatch.
+        resized = query if wq == wt else cv2.resize(query, (wt, template.shape[0]), interpolation=cv2.INTER_LINEAR)
+        shape = float(np.abs(resized - template).mean())
+        return shape + abs(wq - wt) / wt
+    best_shape = 1.0
+    for shift in range(-4, 5):
+        if cut == "right":
+            a0, b0 = max(0, shift), max(0, -shift)
+            w = min(wq - a0, wt - b0)
+            if w >= 8:
+                best_shape = min(best_shape, float(np.abs(query[:, a0:a0 + w] - template[:, b0:b0 + w]).mean()))
+        else:
+            a1, b1 = wq - max(0, shift), wt - max(0, -shift)
+            w = min(a1, b1)
+            if w >= 8:
+                best_shape = min(best_shape, float(np.abs(query[:, a1 - w:a1] - template[:, b1 - w:b1]).mean()))
     if query_cut and not template_cut:
         mismatch = max(0.0, wq - wt) / wt + max(0.0, 0.7 - wq / wt)
     elif template_cut and not query_cut:
         mismatch = max(0.0, wt - wq) / wt
-    elif query_cut:
-        mismatch = 0.0
     else:
-        mismatch = abs(wq - wt) / wt
-    return shape + mismatch
+        mismatch = 0.0
+    return best_shape + mismatch
 
 
 def load_templates(path: Path = TEMPLATES) -> dict:
@@ -140,11 +197,21 @@ class CharacterSelect:
     def __init__(self, camera: Any, press: Callable[[str], None], grab: Callable[[], np.ndarray | None]) -> None:
         """press(name) taps a pad button ("up", "down", "left", "right", "a", "b", "start");
         grab() returns the newest RGB frame."""
-        data = np.load(TEMPLATES)
         # Stored per name: the letter image and whether it was cut by the crop's edge.
         self.templates = load_templates()
         self.press = press
         self.grab = grab
+        self.known_cells: dict[str, tuple[int, int]] = {}
+
+    def cursor_cell(self, frames: int = 2) -> tuple[int, int] | None:
+        """Current (row, col) of the P1 cursor on the character-select grid, or None."""
+        for _ in range(frames):
+            frame = self.grab()
+            if frame is not None:
+                cell = p1_cursor_cell(frame)
+                if cell is not None:
+                    return cell
+        return None
 
     def hovered(self, side: int, frames: int = 3) -> tuple[str | None, float]:
         """The hovered character on a side, and the match distance (lower is surer): the best of a
@@ -160,21 +227,83 @@ class CharacterSelect:
                     break
         return best
 
-    def select(self, target: str, side: int, confirm: bool = True) -> bool:
-        """Moves the side's cursor to `target` by reading names, and confirms with A.
+    def _step_to_cell(self, target_cell: tuple[int, int]) -> bool:
+        """Moves the P1 cursor to `target_cell` using live grid-cursor feedback."""
+        tr, tc = target_cell
+        for _ in range(30):
+            cur = self.cursor_cell()
+            if cur is None:
+                return False
+            cr, cc = cur
+            if (cr, cc) == (tr, tc):
+                return True
+            if cr != tr:
+                # Row 2 is indented by 1 column relative to Rows 0 and 1 (cols 0 and 14 have no
+                # tile directly below them); nudge inward before pressing down into Row 2.
+                if cr == 1 and tr == 2 and cc == 0:
+                    self.press("right")
+                elif cr == 1 and tr == 2 and cc == 14:
+                    self.press("left")
+                elif cr < tr:
+                    self.press("down")
+                else:
+                    self.press("up")
+            else:
+                ncols = GRID_ROWS[cr][1]
+                right_dist = (tc - cc) % ncols
+                left_dist = (cc - tc) % ncols
+                self.press("right" if right_dist <= left_dist else "left")
+        return self.cursor_cell() == target_cell
 
-        A first walk over the grid wants a sure read (distance < 0.15). A name whose template
-        reads less surely on this side (one learned from an old crop) can miss that; if the
-        walk saw the target at all, a second walk accepts the best distance it saw."""
+    def _move_to_next_row(self, cur_row: int | None) -> None:
+        """Moves the P1 cursor down one row, nudging inward if on an outer column above Row 2."""
+        if cur_row is None:
+            self.press("down")
+            return
+        for _ in range(3):
+            cell = self.cursor_cell()
+            if cell is not None and cell[0] == 1 and cell[1] == 0:
+                self.press("right")
+            elif cell is not None and cell[0] == 1 and cell[1] == 14:
+                self.press("left")
+            self.press("down")
+            after = self.cursor_cell()
+            if after is None or after[0] != cur_row:
+                return
+            self.press("right")
+
+    def select(self, target: str, side: int, confirm: bool = True) -> bool:
+        """Moves the side's cursor to `target` by reading names (and tracking the P1 grid cursor),
+        and confirms with A.
+
+        If `side == 1` and `target` was already seen in this session, jumps straight to its cached
+        cell and verifies the name. Otherwise walks all three rows: pass 1 requires a sure read
+        (distance < 0.15); if the target was seen at all (< 0.35), pass 2 accepts the best match."""
+        if side == 1 and target in self.known_cells:
+            if self._step_to_cell(self.known_cells[target]):
+                time.sleep(0.15)
+                name, distance = self.hovered(side)
+                if name == target and distance < 0.25:
+                    if confirm:
+                        self.press("a")
+                    return True
         best = 1.0
         for attempt in range(2):
             threshold = 0.15 if attempt == 0 else min(0.35, best + 0.05)
-            for _ in range(3):
-                self.press("up")
+            if side != 1:
+                for _ in range(3):
+                    self.press("up")
             for _ in range(3):  # rows
-                for _ in range(17):
+                row_start = self.cursor_cell() if side == 1 else None
+                cur_row = row_start[0] if row_start is not None else None
+                ncols = GRID_ROWS[cur_row][1] + 2 if cur_row is not None else 17
+                for _ in range(ncols):
                     time.sleep(0.15)
                     name, distance = self.hovered(side)
+                    if side == 1 and name is not None and distance < 0.15:
+                        cell = self.cursor_cell(frames=1)
+                        if cell is not None:
+                            self.known_cells[name] = cell
                     if name == target:
                         best = min(best, distance)
                         if distance < threshold:
@@ -182,7 +311,10 @@ class CharacterSelect:
                                 self.press("a")
                             return True
                     self.press("right")
-                self.press("down")
+                if side == 1:
+                    self._move_to_next_row(cur_row)
+                else:
+                    self.press("down")
             if best >= 0.35:
                 return False  # never even close: not on the grid
         return False

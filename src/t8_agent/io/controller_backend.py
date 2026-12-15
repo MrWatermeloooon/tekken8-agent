@@ -89,7 +89,15 @@ class VGamepadInputBackend(InputBackend):
                     '.\\.venv\\Scripts\\python -m pip install -e ".[live]"'
                 ) from exc
             self._vgamepad = vgamepad_module
-            gamepad = vgamepad_module.VX360Gamepad()
+            gamepad = None
+            for attempt in range(5):
+                try:
+                    gamepad = vgamepad_module.VX360Gamepad()
+                    break
+                except RuntimeError as exc:
+                    if "VIGEM_ERROR_TARGET_NOT_PLUGGED_IN" not in str(exc) or attempt == 4:
+                        raise
+                    time.sleep(0.5)
         self.gamepad = gamepad
         self._buttons = self._resolve_buttons()
         # Called as input_log(time, held logical buttons, active action) on every

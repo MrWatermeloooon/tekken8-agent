@@ -437,9 +437,22 @@ void test_back_turned_chip_and_stance_chains(const std::vector<FullBindingRow>& 
     const auto& kincho = get("yoshimitsu:275");  // NSS.KIN.f+1+2, and KIN.f+1+2 exists
     check(!kincho.bound() && has_blocker(kincho, "mode version of KIN.f+1+2"),
           "NSS.KIN.f+1+2 is left to KIN.f+1+2");
-    // Conditions written like stances are not stances.
+    // Conditions written like stances: CH stays blocked, while modeled opponent-posture
+    // situations (OTG, wall splat, airborne) and unblockable lows (ubl) now bind cleanly.
     check(has_blocker(get("reina:99"), "situational requirement not modeled: CH"), "SSH.CH.3 needs a counter hit");
-    check(has_blocker(get("kazuya:113"), "situational requirement not modeled: OTG"), "DVK.OTG needs a grounded opponent");
+    const auto& otg = get("kazuya:113");
+    check(otg.bound() && otg.spec->requires_opponent_grounded, "DVK.OTG binds with requires_opponent_grounded");
+    const auto& wall_throw = get("lili:142");
+    check(wall_throw.bound() && wall_throw.spec->requires_opponent_wall_splat,
+          "Lili wall-splat throw binds with requires_opponent_wall_splat");
+    const auto& wall_jack = get("jack-8:180");
+    check(wall_jack.bound() && wall_jack.spec->requires_opponent_wall_splat,
+          "Jack-8 wall-stun throw binds with requires_opponent_wall_splat");
+    const auto& air_throw = get("lars:91");
+    check(air_throw.bound() && air_throw.spec->requires_opponent_airborne,
+          "Lars (airborne).DEN.2+4 binds with requires_opponent_airborne");
+    const auto& ubl = get("kuma:124");
+    check(!has_blocker(ubl, "unsupported hit level: ubl"), "ubl hit level is supported");
 }
 
 int main(int argc, char** argv) {

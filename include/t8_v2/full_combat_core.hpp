@@ -49,7 +49,7 @@ struct Window {
 enum HitFlag : std::uint16_t {
     kHoming = 1U << 0U, kGroundHit = 1U << 1U, kWallSplat = 1U << 2U, kWallBreak = 1U << 3U,
     kFloorBreak = 1U << 4U, kBalconyBreak = 1U << 5U, kTornado = 1U << 6U, kSpike = 1U << 7U,
-    kUnparryable = 1U << 8U, kReversalBreak = 1U << 9U, kHasHeatChip = 1U << 10U,
+    kUnparryable = 1U << 8U, kReversalBreak = 1U << 9U, kHasHeatChip = 1U << 10U, kUnblockable = 1U << 11U,
 };
 
 struct Hit {
@@ -79,6 +79,8 @@ enum MoveFlag : std::uint64_t {
     kHasCounterHitAdvantage = 1ULL << 26U, kHasCounterHitEffect = 1ULL << 27U, kHasLaunchAirFrames = 1ULL << 28U,
     kHasBackTurnedHitAdvantage = 1ULL << 29U, kHasRageArtMax = 1ULL << 30U, kHasHeatDashBlock = 1ULL << 31U,
     kHasHeatDashHit = 1ULL << 32U, kHasInstallChip = 1ULL << 33U, kHasInstallReach = 1ULL << 34U,
+    kRequiresOpponentWallSplat = 1ULL << 35U, kRequiresOpponentGrounded = 1ULL << 36U,
+    kRequiresOpponentAirborne = 1ULL << 37U,
 };
 
 struct Move {
@@ -397,6 +399,9 @@ T8_FULL_HD inline bool legal(const Tables& tables, const State& state, int playe
         const Fighter& other = state.fighters[1 - player];
         if (spec.has(kRequiresBackTurned) != fighter.back_turned) return false;  // back-turned: only BT moves
         if (spec.has(kRequiresOpponentBackTurned) && !other.back_turned) return false;
+        if (spec.has(kRequiresOpponentWallSplat) && other.posture != FullPosture::WallSplat) return false;
+        if (spec.has(kRequiresOpponentGrounded) && other.posture != FullPosture::Grounded) return false;
+        if (spec.has(kRequiresOpponentAirborne) && other.posture != FullPosture::Airborne) return false;
         if (spec.has(kRequiresBackToWall)) {
             const bool facing_right = other.x >= fighter.x;
             const double wall = facing_right ? state.stage.left_wall : state.stage.right_wall;
@@ -1228,7 +1233,7 @@ T8_FULL_HD inline void step(const Tables& tables, State& state, const Input& p1,
                 const bool crouching_guard = stance_guard && target.posture == FullPosture::Crouching &&
                     target.move < 0 && target.universal == FullUniversal::Crouch &&
                     (target.stun == 0 || target.in_blockstun);
-                const bool blocked = hit.level != FullHitLevel::Throw && !target_airborne &&
+                const bool blocked = !(hit.flags & kUnblockable) && hit.level != FullHitLevel::Throw && !target_airborne &&
                     ((standing_guard && !(hit.level == FullHitLevel::Low)) ||
                      (crouching_guard && hit.level != FullHitLevel::Mid && hit.level != FullHitLevel::High));
                 // Getting hit while committed to an attack is a counter-hit.

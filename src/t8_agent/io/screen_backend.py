@@ -189,6 +189,8 @@ class DxcamScreenStateBackend(StateBackend):
                 "position_source": "pose" if pair is not None else "pixels",
                 "p1_posture": postures[0] if self.p1_on_left else postures[1],
                 "p2_posture": postures[1] if self.p1_on_left else postures[0],
+                "p1_keypoints": (pair[0].keypoints if self.p1_on_left else pair[1].keypoints) if pair is not None else None,
+                "p2_keypoints": (pair[1].keypoints if self.p1_on_left else pair[0].keypoints) if pair is not None else None,
                 "position_distance_calibrated": self.position_distance_calibration is not None,
                 "has_health_calibration": bool(self.p1_health_region and self.p2_health_region),
                 "has_position_calibration": bool(self.p1_body_region and self.p2_body_region),

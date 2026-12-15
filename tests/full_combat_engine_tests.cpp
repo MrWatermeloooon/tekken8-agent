@@ -1126,6 +1126,55 @@ void test_determinism_and_validation() {
     check(rejected, "unordered hits are rejected");
 }
 
+void test_opponent_posture_situations_and_unblockable() {
+    auto otg = strike(FullHitLevel::Low, 15.0);
+    otg.requires_opponent_grounded = true;
+    otg.hits[0].unblockable = true;
+
+    auto wall_only = strike(FullHitLevel::Mid, 20.0);
+    wall_only.requires_opponent_wall_splat = true;
+
+    auto air_only = strike(FullHitLevel::Mid, 18.0);
+    air_only.requires_opponent_airborne = true;
+
+    auto ubl_low = strike(FullHitLevel::Low, 16.0);
+    ubl_low.hits[0].unblockable = true;
+
+    auto launch = launcher();
+    auto wall_push = strike(FullHitLevel::Mid, 15.0);
+    wall_push.hit_effect = FullHitEffect::Knockdown;
+    wall_push.pushback_hit = 1.0;
+
+    // 1. Standing opponent: OTG, wall-splat, and airborne moves are illegal; unblockable low hits crouching guard.
+    FullCombatEngine engine = engine_with({otg, wall_only, air_only, ubl_low, launch, wall_push});
+    check(!engine.legal(0, use(0)), "OTG move is illegal against standing opponent");
+    check(!engine.legal(0, use(1)), "wall-splat move is illegal against standing opponent");
+    check(!engine.legal(0, use(2)), "airborne move is illegal against standing opponent");
+    check(engine.legal(0, use(3)), "unblockable low is legal against standing opponent");
+    const auto ubl_res = run(engine, 16, use(3), act(FullUniversal::Crouch), kIdle, act(FullUniversal::Crouch));
+    check(ubl_res.contacts.size() == 1 && ubl_res.contacts[0].contact == FullContact::Hit,
+          "unblockable low hits through crouching guard");
+
+    // 2. Launch opponent -> airborne (air_only legal), then lands -> grounded (otg legal).
+    engine.reset(-0.4, 0.4);
+    run(engine, launch.total_frames(), use(4), act(FullUniversal::Crouch), kIdle, act(FullUniversal::Crouch));
+    check(engine.state().fighters[1].posture == FullPosture::Airborne, "launcher makes opponent airborne");
+    check(!engine.legal(0, use(0)) && !engine.legal(0, use(1)) && engine.legal(0, use(2)),
+          "airborne move is legal only when opponent is airborne");
+    run(engine, 40, kIdle, kIdle);
+    check(engine.state().fighters[1].posture == FullPosture::Grounded, "launched opponent lands grounded");
+    check(engine.legal(0, use(0)) && !engine.legal(0, use(1)) && !engine.legal(0, use(2)),
+          "OTG move is legal only when opponent is grounded");
+
+    // 3. Launch + carry near right wall -> wall_only legal.
+    engine.reset(2.4, 3.2);
+    run(engine, launch.total_frames(), use(4), act(FullUniversal::Crouch), kIdle, act(FullUniversal::Crouch));
+    run(engine, wall_push.total_frames(), use(5), kIdle);
+    check(engine.state().fighters[1].posture == FullPosture::WallSplat, "carry into wall splats opponent");
+    check(!engine.legal(0, use(0)) && engine.legal(0, use(1)) && !engine.legal(0, use(2)),
+          "wall-splat move is legal only when opponent is wall-splatted");
+}
+
 }  // namespace
 
 int main() {
@@ -1152,6 +1201,7 @@ int main() {
         test_airtime_follows_published_advantage();
         test_recoverable_health_rage_and_ko();
         test_reversal_armor_spike_float_and_trades();
+        test_opponent_posture_situations_and_unblockable();
     } catch (const std::exception& error) {
         std::cerr << "engine test error: " << error.what() << '\n';
         return EXIT_FAILURE;

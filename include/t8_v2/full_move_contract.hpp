@@ -795,7 +795,7 @@ T8_FULL_HD constexpr int full_move_observation_size(bool memory, bool noise) {
     return kFullMoveObservationSize + (memory ? kFullMoveMemoryFeatures : 0) + (noise ? kFullMoveNoiseFeatures : 0);
 }
 inline const char* full_move_observation_contract(bool memory, bool noise, bool screen = false) {
-    if (screen) return noise ? "full-move-screen-noise-151-v4" : "full-move-screen-148-v4";  // no screen memory yet
+    if (screen) return noise ? "full-move-screen-noise-151-v5" : "full-move-screen-148-v5";  // no screen memory yet
     if (memory && noise) return "full-move-memory-noise-241-v3";
     if (noise) return "full-move-noise-151-v3";
     if (memory) return kFullMoveMemoryObservationContract;
@@ -881,23 +881,24 @@ T8_FULL_HD inline void apply_observation_noise(const NoiseLevels& levels, const 
 //                Practice they misread during hit flashes and Heat activation (measured).
 //   pose model   the distance (4), both fighters' postures: standing, crouching, airborne,
 //                knocked down (own 8-11, opponent 14-17; src/t8_agent/io/pose_tracker.py)
-//   attack cue   the opponent attacking (50)
+//   move recognizer opponent attacking (50), hit level high/mid/low/throw (51-54), and frames to
+//                   hit / 30 (55; src/t8_agent/live/move_recognizer.py)
 //   own commands can act (24), Rage (29; by its health), stance (33, 34), the move it is in and
 //                how much of it is left (58, 59)
 // A screen-view policy trains on exactly those features of the usual layout; every other state
 // feature is zero, as it is live. The pose model cannot tell a wakeup from lying down or a wall
 // splat from standing, so apply_screen_view folds those postures the same way. Layout and size
-// are unchanged; the contract name (v4 since the pose features) says which features are real.
-// Keep this list in sync with screen_full_move_observation (tests/test_screen_full_move.py
-// reads it from here).
-constexpr int kScreenViewFeatures[] = {0, 1, 2, 3, 4, 8, 9, 10, 11, 14, 15, 16, 17, 24, 29, 32, 33, 34, 50, 58, 59, 63};
+// are unchanged; the contract name (v5 since the move recognizer features 50-55) says which
+// features are real. Keep this list in sync with screen_full_move_observation
+// (tests/test_screen_full_move.py reads it from here).
+constexpr int kScreenViewFeatures[] = {0, 1, 2, 3, 4, 8, 9, 10, 11, 14, 15, 16, 17, 24, 29, 32, 33, 34, 50, 51, 52, 53, 54, 55, 58, 59, 63};
 constexpr int kScreenViewFeatureCount = static_cast<int>(sizeof(kScreenViewFeatures) / sizeof(int));
 
 // The same list as a function, for device code (host arrays are not visible there).
 T8_FULL_HD constexpr bool screen_view_feature(int index) {
     return (index >= 0 && index <= 4) || (index >= 8 && index <= 11) || (index >= 14 && index <= 17) ||
-        index == 24 || index == 29 || index == 32 || index == 33 || index == 34 || index == 50 || index == 58 ||
-        index == 59 || index == 63;
+        index == 24 || index == 29 || index == 32 || index == 33 || index == 34 || (index >= 50 && index <= 55) ||
+        index == 58 || index == 59 || index == 63;
 }
 
 // Zeroes every state feature the screen cannot provide (the roster one-hots stay). Applied

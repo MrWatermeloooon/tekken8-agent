@@ -125,6 +125,9 @@ full_core::Move compile_move(const FullMoveSpec& spec, const std::vector<FullMov
     flag(spec.requires_back_to_wall, kRequiresBackToWall);
     flag(spec.requires_back_turned, kRequiresBackTurned);
     flag(spec.requires_opponent_back_turned, kRequiresOpponentBackTurned);
+    flag(spec.requires_opponent_wall_splat, kRequiresOpponentWallSplat);
+    flag(spec.requires_opponent_grounded, kRequiresOpponentGrounded);
+    flag(spec.requires_opponent_airborne, kRequiresOpponentAirborne);
     flag(spec.requires_opponent_left_side, kRequiresOpponentLeft);
     flag(spec.requires_opponent_right_side, kRequiresOpponentRight);
     flag(spec.result_back_turned, kResultBackTurned);
@@ -233,6 +236,7 @@ full_core::Hit compile_hit(const FullHitSpec& spec) {
     flag(spec.spike, kSpike);
     flag(spec.unparryable, kUnparryable);
     flag(spec.reversal_break, kReversalBreak);
+    flag(spec.unblockable, kUnblockable);
     flag(spec.heat_chip_damage.has_value(), kHasHeatChip);
     hit.first_active_frame = spec.first_active_frame;
     hit.active_frames = spec.active_frames;
