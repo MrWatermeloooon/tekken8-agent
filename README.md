@@ -50,12 +50,12 @@ modes, from screen capture through a virtual controller.
 
 | Part | State |
 |---|---|
-| Move data | 6,393 moves for 41 fighters (Bob has no source data). About 98.6% bind to the engine; the 89 that don't are listed by `t8_v2_full_move_inspect --all --list-unbound`. |
-| Combat engine | Launches, juggles, walls, floors, scaling, Heat, Rage, armor, crushes, parries, throws and throw breaks, recoverable health, stances, back-turned states, opponent-posture gates (`OTG`, wall-splat, airborne), and unblockable lows (`ubl`). Much geometry (range, tracking, active frames) still uses stand-in values. |
-| Training | Main v4 run: 44.4B steps, about 575K steps/s on an RTX 5070 Ti, screen-only observation with live noise (`full-move-screen-noise-151-v4`). Screen contract `v5` (`full-move-screen-noise-151-v5`) now exposes opponent-move features 50–55 for retraining. |
-| Practice validation | Base-roster validation in progress across all 32 playable fighters (12 initial fighters + live collection running for the remaining 20; 10 unowned DLC fighters are auto-skipped). |
-| Live perception | Pose tracking, posture, health and recoverable health work. Distance is calibrated to 0.28 m RMS. The Heat gauge read is unreliable and is not used. |
-| Opponent-move recognizer | Temporal 1D-CNN (`TemporalRecognizer`, 138 skeletal motion channels including root lunge/hip-drop) wired into live screen observation features 50–55 (`LiveMoveRecognizer`). On 12 fighters (unseen moves): attack recall 0.92, timing MAE 5.6 frames; ready to retrain on all 32 base-roster fighters once collection finishes. |
+| Move data | 6,393 moves for 41 fighters (Bob has no source data). About 98.7% bind to the engine; the 81 that don't are listed by `t8_v2_full_move_inspect --all --list-unbound`. |
+| Combat engine | Launches, juggles, walls, floors, scaling, Heat, Rage, armor, crushes, parries, throws and throw breaks, recoverable health, orthogonal mode+stance (`NSS`, `WAR`), back-turned states, opponent-posture gates (`OTG`, wall-splat, airborne), and unblockable lows (`ubl`). Much geometry (range, tracking, active frames) still uses stand-in values. |
+| Training | Main v4 run: 44.4B steps, about 575K steps/s on an RTX 5070 Ti, screen-only observation with live noise (`full-move-screen-noise-151-v4`). Screen contract `v5` (`full-move-screen-noise-151-v5`, plus screen+memory `full-move-screen-noise-m-241-v5`) now exposes opponent-move features 50–55 for retraining. |
+| Practice validation | 2,190 moves confirmed in the game (startup and damage) across 30 base-roster fighters (10 unowned DLC fighters are auto-skipped; `devil-jin` and `zafina` still pending). |
+| Live perception | Pose tracking, posture, health, recoverable health, and debounced Heat gauge tracking (`HudTracker`) work; distance is calibrated to 0.28 m RMS. Heat features stay disabled in `v5` until verified on live match captures. |
+| Opponent-move recognizer | Temporal 1D-CNN (`TemporalRecognizer`, 138 skeletal motion channels including root lunge/hip-drop) wired into live screen observation features 50–55 (`LiveMoveRecognizer`). Trained on 106K windows across the base roster (unseen moves): attack recall 0.91, level accuracy 0.57 (macro 0.44, high 0.51, throw 0.45), timing MAE 5.5 frames. |
 | Full matches in the real game | Not done yet. |
 
 ### What the experiments showed
@@ -258,19 +258,20 @@ every key.
 ## Known limits and next steps
 
 - **Move geometry is provisional.** Range, tracking, active frames and some recovery are stand-in
-  values. Engine-wide constants (scaling, Heat duration, juggle timing) are not measured yet.
-- **Practice validation covers standing-start moves only.** Stance, crouch, while-standing (`WS`),
-  Heat, Rage and sidestep moves need the controller to set up the prerequisite state first. Unowned
-  DLC fighters (10 of 42) cannot be validated locally.
-- **Retrain recognizer + v5 policy.** Once the 32-fighter base-roster collection finishes, retrain
-  `models/move_recognizer.pt` on all 32 fighters and train a `v5` screen-observation policy
-  (`full-move-screen-noise-151-v5`) that uses opponent-move features 50–55.
-- **Heat gauge perception.** Live Heat gauge reading (`hud_reader.py`) still misreads during hit
-  flashes and Heat activation and remains disabled.
-- **Remaining engine edge cases (89 unbound moves).** The engine holds one stance at a time
-  (blocking 8 compound mode+stance moves like Yoshimitsu's `NSS.KIN` and Heihachi's Warrior
-  Instinct variants); counter-hit-only follow-ups, landing/running states, and variable chain-throw
-  breaks are not modeled yet, and Bob has no frame-data source.
+  values; `scripts/measure_move_geometry.py` automates Practice-mode range/pushback/travel
+  measurement into `data/measurements/`. Engine-wide constants (scaling, Heat duration, juggle
+  timing) are not measured yet.
+- **Practice validation covers 30 base-roster fighters (standing-start moves).** Non-standing setup
+  (`FC`, `WS`, `SS`, Heat) is available via `validate_moves.py --include-non-standing` and still
+  needs live timing tuning; `devil-jin` and `zafina` remain for standing collection, and 10 unowned
+  DLC fighters cannot be validated locally.
+- **Train a `v5` policy.** Train a `full-move-screen-noise-151-v5` (or screen+memory
+  `full-move-screen-noise-m-241-v5`) policy that uses opponent-move features 50–55.
+- **Live Heat gauge integration.** `HudTracker` is hardened against hit flashes and tested, and
+  still needs live Practice verification before enabling Heat features (`26–28, 31`) in the screen
+  contract.
+- **Remaining engine edge cases (81 unbound moves).** Counter-hit-only follow-ups, landing/running
+  states, and variable chain-throw breaks are not modeled yet, and Bob has no frame-data source.
 - **Full real-game matches** against the CPU and in local versus are the next milestone.
 
 ## Author
