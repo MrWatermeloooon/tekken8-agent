@@ -315,36 +315,44 @@ __device__ long long feature_table_offset(const std::int32_t* tables, int table_
 
 __global__ void parametric_policy_output_kernel(
     const float* query_and_value,
-    const float* action_features,
+    const float* action_features_t,  // [table, feature, action] for coalesced reads across actions
     const std::int32_t* tables,
     int table_count,
     std::size_t batch_size,
     int action_count,
     int feature_size,
     float* policy_output) {
-    const std::size_t lane = blockIdx.x * blockDim.x + threadIdx.x;
+    extern __shared__ float shared_query[];
+    const std::size_t lane = blockIdx.x;
     if (lane >= batch_size) return;
-    const float scale = rsqrtf(static_cast<float>(feature_size));
+    const int tid = static_cast<int>(threadIdx.x);
     const std::size_t query_base = lane * static_cast<std::size_t>(feature_size + 1);
     const std::size_t output_base = lane * static_cast<std::size_t>(action_count + 1);
+    for (int f = tid; f <= feature_size; f += static_cast<int>(blockDim.x)) {
+        shared_query[f] = query_and_value[query_base + f];
+    }
+    __syncthreads();
     const long long table_base = feature_table_offset(tables, table_count, lane, action_count, feature_size);
     if (table_base < 0) {
         // An invalid table makes the sample non-finite, which the sampler and the
         // rollout validation reject, instead of silently scoring another character.
-        for (int action = 0; action <= action_count; ++action) policy_output[output_base + action] = nanf("");
+        for (int action = tid; action <= action_count; action += static_cast<int>(blockDim.x)) {
+            policy_output[output_base + action] = nanf("");
+        }
         return;
     }
-    for (int action = 0; action < action_count; ++action) {
+    const float scale = rsqrtf(static_cast<float>(feature_size));
+    const float* table_t = action_features_t + static_cast<std::size_t>(table_base);
+    for (int action = tid; action < action_count; action += static_cast<int>(blockDim.x)) {
         float score = 0.0F;
-        const std::size_t feature_base = static_cast<std::size_t>(table_base) +
-            static_cast<std::size_t>(action) * feature_size;
         for (int feature = 0; feature < feature_size; ++feature) {
-            score += query_and_value[query_base + feature] *
-                action_features[feature_base + feature];
+            score += shared_query[feature] * table_t[static_cast<std::size_t>(feature) * action_count + action];
         }
         policy_output[output_base + action] = score * scale;
     }
-    policy_output[output_base + action_count] = query_and_value[query_base + feature_size];
+    if (tid == 0) {
+        policy_output[output_base + action_count] = shared_query[feature_size];
+    }
 }
 
 __global__ void parametric_policy_gradient_kernel(
@@ -402,22 +410,28 @@ __global__ void gather_minibatch_kernel(
     float* advantages,
     float* returns,
     std::int32_t* tables) {
-    const std::size_t lane = blockIdx.x * blockDim.x + threadIdx.x;
+    const std::size_t lane = blockIdx.x;
     if (lane >= batch_size) return;
+    const int tid = static_cast<int>(threadIdx.x);
     const std::size_t source = permutation[batch_offset + lane];
-    tables[lane] = source_tables == nullptr ? 0 : source_tables[source];
-    for (int feature = 0; feature < observation_size; ++feature) {
-        observations[lane * observation_size + feature] =
-            source_observations[source * observation_size + feature];
+    const float* src_obs = source_observations + source * static_cast<std::size_t>(observation_size);
+    float* dst_obs = observations + lane * static_cast<std::size_t>(observation_size);
+    for (int feature = tid; feature < observation_size; feature += static_cast<int>(blockDim.x)) {
+        dst_obs[feature] = src_obs[feature];
     }
-    for (int action = 0; action < action_count; ++action) {
-        masks[lane * action_count + action] = source_masks[source * action_count + action];
+    const std::uint8_t* src_mask = source_masks + source * static_cast<std::size_t>(action_count);
+    std::uint8_t* dst_mask = masks + lane * static_cast<std::size_t>(action_count);
+    for (int action = tid; action < action_count; action += static_cast<int>(blockDim.x)) {
+        dst_mask[action] = src_mask[action];
     }
-    actions[lane] = source_actions[source];
-    old_log_probabilities[lane] = source_old_log_probabilities[source];
-    old_values[lane] = source_old_values[source];
-    advantages[lane] = source_advantages[source];
-    returns[lane] = source_returns[source];
+    if (tid == 0) {
+        tables[lane] = source_tables == nullptr ? 0 : source_tables[source];
+        actions[lane] = source_actions[source];
+        old_log_probabilities[lane] = source_old_log_probabilities[source];
+        old_values[lane] = source_old_values[source];
+        advantages[lane] = source_advantages[source];
+        returns[lane] = source_returns[source];
+    }
 }
 
 __global__ void validate_rollout_kernel(
@@ -630,44 +644,25 @@ __global__ void tanh_backward_kernel(
     gradient[index] = upstream[index] * (1.0F - activation[index] * activation[index]);
 }
 
-__global__ void bias_gradient_kernel(
-    const float* output_gradient,
-    float* bias_gradient,
-    std::size_t batch_size,
-    int width) {
-    // One block per output feature: threads cooperatively reduce over the
-    // batch dimension instead of a single thread scanning the whole batch,
-    // which collapsed to `width`-way parallelism regardless of batch size.
-    __shared__ float shared[kThreads];
-    const int feature = blockIdx.x;
-    if (feature >= width) return;
-    float local = 0.0F;
-    for (std::size_t lane = threadIdx.x; lane < batch_size; lane += blockDim.x) {
-        local += output_gradient[lane * width + feature];
-    }
-    shared[threadIdx.x] = local;
-    __syncthreads();
-    for (int stride = kThreads / 2; stride > 0; stride /= 2) {
-        if (threadIdx.x < stride) shared[threadIdx.x] += shared[threadIdx.x + stride];
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) bias_gradient[feature] = shared[0];
-}
+constexpr int kGradNormBlocks = 64;
 
-// Squared norm of every gradient tensor, in list order (per thread, the same order the
-// fixed six-tensor version used, so the default network's sum is unchanged).
-__global__ void gradient_square_sum_kernel(
+// Stage 1: 64 blocks reduce every gradient tensor in parallel into fixed per-block partials.
+__global__ void gradient_square_sum_stage1_kernel(
     const float* const* tensors,
     const std::size_t* counts,
     int tensor_count,
-    float* sum,
-    float* metrics) {
+    float* partial_sums) {
     __shared__ float shared[kThreads];
+    const std::size_t global_tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t global_stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
     float local = 0.0F;
     for (int tensor = 0; tensor < tensor_count; ++tensor) {
         const float* values = tensors[tensor];
-        for (std::size_t index = threadIdx.x; index < counts[tensor]; index += blockDim.x)
-            local += values[index] * values[index];
+        const std::size_t count = counts[tensor];
+        for (std::size_t index = global_tid; index < count; index += global_stride) {
+            const float v = values[index];
+            local += v * v;
+        }
     }
     shared[threadIdx.x] = local;
     __syncthreads();
@@ -675,7 +670,23 @@ __global__ void gradient_square_sum_kernel(
         if (threadIdx.x < stride) shared[threadIdx.x] += shared[threadIdx.x + stride];
         __syncthreads();
     }
-    if (threadIdx.x == 0) {
+    if (threadIdx.x == 0) partial_sums[blockIdx.x] = shared[0];
+}
+
+// Stage 2: deterministic fixed-order reduction of the 64 block partials.
+__global__ void gradient_square_sum_stage2_kernel(
+    const float* partial_sums,
+    float* sum,
+    float* metrics) {
+    __shared__ float shared[kGradNormBlocks];
+    const int tid = static_cast<int>(threadIdx.x);
+    shared[tid] = partial_sums[tid];
+    __syncthreads();
+    for (int stride = kGradNormBlocks / 2; stride > 0; stride /= 2) {
+        if (tid < stride) shared[tid] += shared[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) {
         sum[0] = shared[0];
         atomicAdd(metrics + 5, sqrtf(shared[0]));
     }
@@ -865,6 +876,9 @@ struct GpuActorCritic::Impl {
     float* parametric_policy_output = nullptr;
     float* parametric_policy_gradients = nullptr;
     float* action_features = nullptr;
+    float* action_features_t = nullptr;  // transposed [table, feature, action]
+    float* ones_vector = nullptr;        // [capacity] all 1.0F for coalesced cublasSgemv bias gradients
+    float* gradient_partial_sums = nullptr;
     bool action_features_initialized = false;
     int feature_tables = 1;
     std::int32_t* train_tables = nullptr;
@@ -992,7 +1006,17 @@ struct GpuActorCritic::Impl {
             check_cuda(cudaMalloc(&action_features,
                                   sizeof(float) * config.action_count * config.action_feature_size),
                        "allocate parametric action features");
+            check_cuda(cudaMalloc(&action_features_t,
+                                  sizeof(float) * config.action_count * config.action_feature_size),
+                       "allocate transposed action features");
         }
+        check_cuda(cudaMalloc(&ones_vector, sizeof(float) * capacity), "allocate ones vector");
+        {
+            std::vector<float> host_ones(capacity, 1.0F);
+            check_cuda(cudaMemcpy(ones_vector, host_ones.data(), sizeof(float) * capacity, cudaMemcpyHostToDevice),
+                       "upload ones vector");
+        }
+        check_cuda(cudaMalloc(&gradient_partial_sums, sizeof(float) * kGradNormBlocks), "allocate gradient partial sums");
         check_cuda(cudaMalloc(&logits, sizeof(float) * capacity * config.action_count), "allocate policy logits");
         check_cuda(cudaMalloc(&actions, sizeof(std::int64_t) * capacity), "allocate sampled actions");
         check_cuda(cudaMalloc(&log_probabilities, sizeof(float) * capacity), "allocate log probabilities");
@@ -1220,6 +1244,9 @@ struct GpuActorCritic::Impl {
         cudaFree(actor_critic_output);
         cudaFree(parametric_policy_output);
         cudaFree(parametric_policy_gradients);
+        cudaFree(gradient_partial_sums);
+        cudaFree(ones_vector);
+        cudaFree(action_features_t);
         cudaFree(action_features);
         if (cublas != nullptr) cublasDestroy(cublas);
     }
@@ -1297,7 +1324,11 @@ struct GpuActorCritic::Impl {
         const std::size_t samples = static_cast<std::size_t>(batch);
         const auto dense = [&](Dense& layer, const float* input, const float* out_grad, float* input_upstream) {
             weight_gradient(input, out_grad, layer.gw, batch, layer.in, layer.out);
-            bias_gradient_kernel<<<layer.out, kThreads, 0, stream>>>(out_grad, layer.gb, samples, layer.out);
+            constexpr float one = 1.0F;
+            constexpr float zero = 0.0F;
+            check_cublas(cublasSgemv(
+                cublas, CUBLAS_OP_N, layer.out, batch, &one, out_grad, layer.out, ones_vector, 1, &zero, layer.gb, 1),
+                "actor-critic bias gradient");
             if (input_upstream != nullptr) input_gradient(layer.w, out_grad, input_upstream, batch, layer.in, layer.out);
         };
         const auto through_tanh = [&](Dense& layer) {
@@ -1341,9 +1372,11 @@ struct GpuActorCritic::Impl {
         if (!action_features_initialized) {
             throw std::logic_error("parametric policy action features have not been installed");
         }
-        parametric_policy_output_kernel<<<blocks_for(static_cast<std::size_t>(batch)),
-                                          kThreads, 0, stream>>>(
-            actor_critic_output, action_features, tables, feature_tables, static_cast<std::size_t>(batch),
+        const std::size_t shared_bytes =
+            sizeof(float) * static_cast<std::size_t>(config.action_feature_size + 1);
+        parametric_policy_output_kernel<<<static_cast<unsigned int>(batch),
+                                          kThreads, shared_bytes, stream>>>(
+            actor_critic_output, action_features_t, tables, feature_tables, static_cast<std::size_t>(batch),
             config.action_count, config.action_feature_size, parametric_policy_output);
         return parametric_policy_output;
     }
@@ -1482,17 +1515,36 @@ void GpuActorCritic::set_action_feature_tables(
         impl_->config.action_feature_size;
     if (tables != impl_->feature_tables) {
         check_cuda(cudaFree(impl_->action_features), "release parametric action features");
+        check_cuda(cudaFree(impl_->action_features_t), "release transposed action features");
         impl_->action_features = nullptr;
+        impl_->action_features_t = nullptr;
         check_cuda(cudaMalloc(&impl_->action_features, sizeof(float) * expected), "allocate parametric action features");
+        check_cuda(cudaMalloc(&impl_->action_features_t, sizeof(float) * expected), "allocate transposed action features");
         impl_->feature_tables = tables;
     }
     if (features.size() != expected ||
         !std::all_of(features.begin(), features.end(), [](float value) { return std::isfinite(value); })) {
         throw std::invalid_argument("parametric action feature tensor has the wrong shape or non-finite values");
     }
+    const int A = impl_->config.action_count;
+    const int F = impl_->config.action_feature_size;
+    std::vector<float> transposed(expected);
+    for (int t = 0; t < tables; ++t) {
+        const std::size_t base = static_cast<std::size_t>(t) * A * F;
+        for (int a = 0; a < A; ++a) {
+            for (int f = 0; f < F; ++f) {
+                transposed[base + static_cast<std::size_t>(f) * A + a] =
+                    features[base + static_cast<std::size_t>(a) * F + f];
+            }
+        }
+    }
     check_cuda(cudaMemcpyAsync(impl_->action_features, features.data(), sizeof(float) * features.size(),
                                cudaMemcpyHostToDevice, as_stream(stream)),
                "upload parametric action features");
+    check_cuda(cudaMemcpyAsync(impl_->action_features_t, transposed.data(), sizeof(float) * transposed.size(),
+                               cudaMemcpyHostToDevice, as_stream(stream)),
+               "upload transposed parametric action features");
+    check_cuda(cudaStreamSynchronize(as_stream(stream)), "synchronize transposed action features upload");
     impl_->action_features_initialized = true;
 }
 
@@ -1584,7 +1636,7 @@ PpoUpdateMetrics GpuActorCritic::update_ppo(
                                                     rollout.sample_count - batch_offset);
             const int batch = static_cast<int>(batch_size);
             ++minibatches;
-            gather_minibatch_kernel<<<blocks_for(batch_size), kThreads, 0, cuda_stream>>>(
+            gather_minibatch_kernel<<<static_cast<unsigned int>(batch_size), 128, 0, cuda_stream>>>(
                 rollout.observations, rollout.action_masks, rollout.actions,
                 rollout.old_log_probabilities, rollout.old_values,
                 rollout.advantages, rollout.returns, rollout.feature_tables,
@@ -1593,8 +1645,7 @@ PpoUpdateMetrics GpuActorCritic::update_ppo(
                 impl_->train_observations, impl_->train_masks, impl_->train_actions,
                 impl_->train_old_log_probabilities, impl_->train_old_values,
                 impl_->train_advantages, impl_->train_returns, impl_->train_tables);
-            const float* network_input =
-                impl_->forward_network(impl_->train_observations, batch, cuda_stream);
+            const float* network_input = impl_->forward_network(impl_->train_observations, batch, cuda_stream);
             float* policy_output = impl_->materialize_policy_output(batch, cuda_stream, impl_->train_tables);
             float* policy_gradients = impl_->parametric()
                 ? impl_->parametric_policy_gradients : impl_->output_gradients;
@@ -1619,9 +1670,11 @@ PpoUpdateMetrics GpuActorCritic::update_ppo(
             }
 
             impl_->backward_network(network_input, batch, cuda_stream);
-            gradient_square_sum_kernel<<<1, kThreads, 0, cuda_stream>>>(
+            gradient_square_sum_stage1_kernel<<<kGradNormBlocks, kThreads, 0, cuda_stream>>>(
                 impl_->device_gradient_list, impl_->device_gradient_counts, impl_->gradient_tensor_count,
-                impl_->gradient_square_sum, impl_->metric_sums);
+                impl_->gradient_partial_sums);
+            gradient_square_sum_stage2_kernel<<<1, kGradNormBlocks, 0, cuda_stream>>>(
+                impl_->gradient_partial_sums, impl_->gradient_square_sum, impl_->metric_sums);
 
             ++impl_->optimizer_step;
             const float correction1 = 1.0F - std::pow(update_config.adam_beta1,
