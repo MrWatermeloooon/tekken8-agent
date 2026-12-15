@@ -52,7 +52,7 @@ modes, from screen capture through a virtual controller.
 |---|---|
 | Move data | 6,393 moves for 41 fighters (Bob has no source data). About 98.7% bind to the engine; the 81 that don't are listed by `t8_v2_full_move_inspect --all --list-unbound`. |
 | Combat engine | Launches, juggles, walls, floors, scaling, Heat, Rage, armor, crushes, parries, throws and throw breaks, recoverable health, orthogonal mode+stance (`NSS`, `WAR`), back-turned states, opponent-posture gates (`OTG`, wall-splat, airborne), and unblockable lows (`ubl`). Much geometry (range, tracking, active frames) still uses stand-in values. |
-| Training | Main v4 run: 44.4B steps, about 575K steps/s on an RTX 5070 Ti, screen-only observation with live noise (`full-move-screen-noise-151-v4`). Screen contract `v5` (`full-move-screen-noise-151-v5`, plus screen+memory `full-move-screen-noise-m-241-v5`) now exposes opponent-move features 50–55 for retraining. |
+| Training | Main v4 run: 44.4B steps, screen-only observation with live noise (`full-move-screen-noise-151-v4`). Screen contract `v5` (`full-move-screen-noise-151-v5`, plus screen+memory `full-move-screen-noise-m-241-v5`) exposes opponent-move features 50–55; CUDA PPO now runs at ~1.0M steps/s live (~1.09M steps/s benchmark) on an RTX 5070 Ti with TF32. |
 | Practice validation | 2,190 moves confirmed in the game (startup and damage) across 30 base-roster fighters (10 unowned DLC fighters are auto-skipped; `devil-jin` and `zafina` still pending). |
 | Live perception | Pose tracking, posture, health, recoverable health, and debounced Heat gauge tracking (`HudTracker`) work; distance is calibrated to 0.28 m RMS. Heat features stay disabled in `v5` until verified on live match captures. |
 | Opponent-move recognizer | Temporal 1D-CNN (`TemporalRecognizer`, 138 skeletal motion channels including root lunge/hip-drop) wired into live screen observation features 50–55 (`LiveMoveRecognizer`). Trained on 106K windows across the base roster (unseen moves): attack recall 0.91, level accuracy 0.57 (macro 0.44, high 0.51, throw 0.45), timing MAE 5.5 frames. |
@@ -100,9 +100,10 @@ head-to-head in the simulator over several seeds.
 For live play you also need Tekken 8 and the ViGEmBus driver (Windows) or `uinput` access (Linux).
 Install Python live packages with `.[live]` on Windows (`dxcam`, `opencv-python`, `keyboard`,
 `vgamepad`, `torch`) or `.[live-linux]` on Linux (`evdev`, `mss`, `opencv-python`, `keyboard`,
-`torch`). The desktop visualizers and headless visualizer test also require `pygame`, and pose
-tracking requires `ultralytics` with `models/yolov8n-pose.pt` downloaded into `models/`. Pretrained
-`.t8ppo` checkpoints and `models/` weights are gitignored and not bundled in this repository.
+`torch`). Optional extras `.[viz]` (`pygame`, for the desktop visualizers and headless visualizer
+test) and `.[pose]` (`ultralytics`, for YOLOv8n-pose tracking with `models/yolov8n-pose.pt`
+downloaded into `models/`) are also defined in `pyproject.toml`. Pretrained `.t8ppo` checkpoints
+and `models/` weights are gitignored and not bundled in this repository.
 
 ## Build and test
 
@@ -114,7 +115,7 @@ visualizer tests.
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install --upgrade pip
 .venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
-.venv\Scripts\python.exe -m pip install -e ".[dev,live]" pygame ultralytics
+.venv\Scripts\python.exe -m pip install -e ".[dev,live,viz,pose]"
 
 cmake -S . -B build-gpu -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build build-gpu --config Release --parallel
@@ -234,6 +235,7 @@ first (with `scripts/calibrate_live_screen.py` and `scripts/controller_calibrati
 .venv\Scripts\python.exe scripts\check_live_setup.py
 .venv\Scripts\python.exe scripts\auto_calibrate_distance.py --write-config  # fits screen distance to Practice readout
 .venv\Scripts\python.exe scripts\validate_moves.py --character jun --write-ledger
+.venv\Scripts\python.exe scripts\measure_move_geometry.py --character jun --write-measurements  # optional: measure real range/pushback/travel
 .venv\Scripts\python.exe scripts\collect_characters.py                      # every fighter: validation + pose recordings
 .venv\Scripts\python.exe tools\train_move_recognizer.py                     # train TCN opponent-move recognizer
 .venv\Scripts\python.exe scripts\live_vision_play.py --dry-run --allow-unvalidated --agent full-move `
