@@ -98,9 +98,11 @@ struct Move {
     int heat_dash_hit_advantage = 0;
     int heat_cost_frames = 0;
     int required_stance = -1;
+    int required_mode = -1;
     int result_stance = -1;
     int result_stance_on_hit = -1;
     int result_stance_on_block = -1;
+    int result_mode = -1;
     int parry_outcomes[4] = {-1, -1, -1, -1};  // move indices by level class
     int heat_parry_outcome = -1;
     FullHitEffect hit_effect = FullHitEffect::Stun;
@@ -146,6 +148,7 @@ struct Move {
 
 struct Stance {
     bool can_guard = true;
+    bool is_mode = false;
     bool has_max_frames = false;
     int max_frames = 0;
     std::uint8_t auto_parry = 0;
@@ -207,6 +210,7 @@ struct Fighter {
     bool techable = false;
     bool crumpled = false;
     int stance = -1;
+    int mode = -1;
     int heat_frames = 0;
     int throw_break_frames = 0;
     int pending_throw_hit = -1;
@@ -338,6 +342,20 @@ T8_FULL_HD inline const Stance* stance_rule(const Tables& tables, const State& s
     if (stance < 0 || stance >= tables.side[player].stance_count) return nullptr;
     return &tables.side[player].stances[stance];
 }
+T8_FULL_HD inline bool is_mode_stance(const Tables& tables, int player, int stance) {
+    if (stance < 0 || stance >= tables.side[player].stance_count) return false;
+    return tables.side[player].stances[stance].is_mode;
+}
+T8_FULL_HD inline void apply_result_stance(const Tables& tables, Fighter& fighter, int player,
+                                           int next_stance, int result_mode) {
+    if (is_mode_stance(tables, player, next_stance)) {
+        fighter.mode = next_stance;
+        fighter.stance = -1;
+    } else {
+        fighter.stance = next_stance;
+    }
+    if (result_mode >= 0) fighter.mode = result_mode;
+}
 
 // ---------------------------------------------------------------- engine
 
@@ -416,8 +434,11 @@ T8_FULL_HD inline bool legal(const Tables& tables, const State& state, int playe
             if (spec.has(kRequiresOpponentLeft) && side > -config.side_exposure_ratio) return false;
             if (spec.has(kRequiresOpponentRight) && side < config.side_exposure_ratio) return false;
         }
+        const bool mode_ok = spec.required_mode < 0 || spec.required_mode == fighter.mode;
+        const bool stance_ok = spec.required_stance < 0 || spec.required_stance == fighter.stance ||
+            (spec.required_mode < 0 && fighter.stance < 0 && spec.required_stance == fighter.mode);
         return spec.required_posture == fighter.posture &&
-            (spec.required_stance < 0 || spec.required_stance == fighter.stance) &&
+            mode_ok && stance_ok &&
             (!spec.has(kRequiresHeat) || fighter.heat) && (!spec.has(kConsumesHeat) || fighter.heat) &&
             (spec.heat_cost_frames == 0 || fighter.heat) &&
             (!spec.has(kEngagesHeat) || (fighter.heat_available && !fighter.heat)) &&
@@ -1038,9 +1059,10 @@ T8_FULL_HD inline void step(const Tables& tables, State& state, const Input& p1,
                 fighter.x += forward * spec.travel / approach_frames;
             }
             if (fighter.action_frame >= spec.total_frames && !holding_throw) {
-                fighter.stance = fighter.move_hit && spec.result_stance_on_hit >= 0 ? spec.result_stance_on_hit
+                const int next_stance = fighter.move_hit && spec.result_stance_on_hit >= 0 ? spec.result_stance_on_hit
                     : fighter.move_blocked && spec.result_stance_on_block >= 0 ? spec.result_stance_on_block
                     : spec.result_stance;
+                apply_result_stance(tables, fighter, player, next_stance, spec.result_mode);
                 fighter.stance_frames = 0;
                 fighter.back_turned = spec.has(kResultBackTurned);
                 fighter.move = -1;
@@ -1266,7 +1288,8 @@ T8_FULL_HD inline void step(const Tables& tables, State& state, const Input& p1,
         apply_contact(tables, state, 1 - player, move_index, -1, hit_index, FullContact::Hit,
                       thrower.action_frame - hit_of(tables, 1 - player, spec, hit_index).first_active_frame, events);
         if (thrower.move >= 0 && thrower.action_frame >= spec.total_frames) {
-            thrower.stance = spec.result_stance;
+            apply_result_stance(tables, thrower, 1 - player, spec.result_stance, spec.result_mode);
+            thrower.stance_frames = 0;
             thrower.move = -1;
             thrower.action_frame = universal_duration(FullUniversal::Idle, config);
         }

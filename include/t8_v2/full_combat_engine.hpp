@@ -143,9 +143,11 @@ struct FullMoveSpec {
     std::optional<int> launch_air_frames;
     FullPosture required_posture = FullPosture::Standing;
     int required_stance = -1;
+    int required_mode = -1;         // persistent mode required alongside required_stance (e.g. NSS, WAR)
     int result_stance = -1;         // stance entered when the move ends
     int result_stance_on_hit = -1;  // replaces result_stance if the move hit
     int result_stance_on_block = -1;  // ... or was blocked
+    int result_mode = -1;           // persistent mode entered when the move ends (-1 = unchanged)
     bool result_crouching = false;  // ends crouched ("r25 FC")
     bool requires_sidestep = false; // "SS." moves: performed out of a sidestep
     bool reactive = false;          // a parry outcome: played by the engine, never input
@@ -295,6 +297,7 @@ struct FullEngineConfig {
 struct FullStanceRule {
     std::string name;
     bool can_guard = true;
+    bool is_mode = false;                // persistent mode (e.g. NSS, WAR): preserved across transient stances
     std::optional<int> max_frames;       // returns to neutral after this long
     std::uint8_t auto_parry = 0;         // level classes parried while idle in the stance
     std::array<std::string, 4> parry_outcomes{};  // stable ids by level class
@@ -335,6 +338,7 @@ struct FullFighter {
     double axis = 0.0;
     FullPosture posture = FullPosture::Standing;
     int stance = -1;
+    int mode = -1;                    // persistent mode stance index (e.g. NSS, WAR), orthogonal to stance
     bool heat = false;
     bool heat_available = true;       // one Heat per round
     int heat_frames = 0;              // Heat time remaining

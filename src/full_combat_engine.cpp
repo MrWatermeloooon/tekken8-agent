@@ -171,9 +171,11 @@ full_core::Move compile_move(const FullMoveSpec& spec, const std::vector<FullMov
     move.heat_dash_hit_advantage = spec.heat_dash_hit_advantage.value_or(0);
     move.heat_cost_frames = spec.heat_cost_frames;
     move.required_stance = spec.required_stance;
+    move.required_mode = spec.required_mode;
     move.result_stance = spec.result_stance;
     move.result_stance_on_hit = spec.result_stance_on_hit;
     move.result_stance_on_block = spec.result_stance_on_block;
+    move.result_mode = spec.result_mode;
     for (std::size_t level = 0; level < 4; ++level) {
         move.parry_outcomes[level] = outcome_index(moveset, spec.parry_outcomes[level]);
     }
@@ -282,6 +284,7 @@ FullCompiledTables compile_full_tables(const std::array<std::vector<FullMoveSpec
         for (const auto& stance : rule.stances) {
             full_core::Stance compiled_stance{};
             compiled_stance.can_guard = stance.can_guard;
+            compiled_stance.is_mode = stance.is_mode;
             compiled_stance.has_max_frames = stance.max_frames.has_value();
             compiled_stance.max_frames = stance.max_frames.value_or(0);
             compiled_stance.auto_parry = stance.auto_parry;
@@ -333,6 +336,7 @@ full_core::State to_core_state(const FullEngineState& state) {
         c.techable = f.techable;
         c.crumpled = f.crumpled;
         c.stance = f.stance;
+        c.mode = f.mode;
         c.heat_frames = f.heat_frames;
         c.throw_break_frames = f.throw_break_frames;
         c.pending_throw_hit = f.pending_throw_hit;
@@ -386,6 +390,7 @@ FullEngineState from_core_state(const full_core::State& state) {
         f.techable = c.techable;
         f.crumpled = c.crumpled;
         f.stance = c.stance;
+        f.mode = c.mode;
         f.heat_frames = c.heat_frames;
         f.throw_break_frames = c.throw_break_frames;
         f.pending_throw_hit = c.pending_throw_hit;

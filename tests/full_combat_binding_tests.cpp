@@ -433,10 +433,25 @@ void test_back_turned_chip_and_stance_chains(const std::vector<FullBindingRow>& 
           "MD1.HSP.b+4 binds from HSP");
     const auto& leo = get("leo:127");  // LTG.KNK.4,1+2
     check(leo.bound() && leo.spec->required_stance == stance("KNK"), "LTG.KNK.4,1+2 binds from KNK");
-    // A mode's version of a move its stance already has stays with that move.
-    const auto& kincho = get("yoshimitsu:275");  // NSS.KIN.f+1+2, and KIN.f+1+2 exists
-    check(!kincho.bound() && has_blocker(kincho, "mode version of KIN.f+1+2"),
-          "NSS.KIN.f+1+2 is left to KIN.f+1+2");
+    // Compound mode+stance moves bind with both required_mode and required_stance.
+    const auto& nss_ind = get("yoshimitsu:270");  // NSS.IND.1
+    check(nss_ind.bound() && nss_ind.spec->required_mode == stance("NSS") &&
+              nss_ind.spec->required_stance == stance("IND"),
+          "NSS.IND.1 binds with mode NSS and stance IND");
+    for (const char* id : {"yoshimitsu:271", "yoshimitsu:272", "yoshimitsu:273", "yoshimitsu:274", "yoshimitsu:275"}) {
+        const auto& move = get(id);
+        check(move.bound() && move.spec->required_mode == stance("NSS") &&
+                  move.spec->required_stance == stance("KIN"),
+              std::string(id) + " binds with mode NSS and stance KIN");
+    }
+    const auto& war_fuj = get("heihachi:129");  // WAR.FUJ.2
+    check(war_fuj.bound() && war_fuj.spec->required_mode == stance("WAR") &&
+              war_fuj.spec->required_stance == stance("FUJ"),
+          "WAR.FUJ.2 binds with mode WAR and stance FUJ");
+    const auto& war_rai = get("heihachi:130");  // WAR.RAI.1
+    check(war_rai.bound() && war_rai.spec->required_mode == stance("WAR") &&
+              war_rai.spec->required_stance == stance("RAI"),
+          "WAR.RAI.1 binds with mode WAR and stance RAI");
     // Conditions written like stances: CH stays blocked, while modeled opponent-posture
     // situations (OTG, wall splat, airborne) and unblockable lows (ubl) now bind cleanly.
     check(has_blocker(get("reina:99"), "situational requirement not modeled: CH"), "SSH.CH.3 needs a counter hit");

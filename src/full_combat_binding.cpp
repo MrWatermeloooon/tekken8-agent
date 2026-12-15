@@ -247,6 +247,10 @@ std::optional<std::string> provisional_level(const std::string& text) {
     return std::nullopt;
 }
 
+bool is_persistent_mode(const std::string& name) {
+    return name == "NSS" || name == "WAR";
+}
+
 }  // namespace
 
 std::string automatic_transition_target(const std::string& text) {
@@ -270,7 +274,8 @@ void add_provisional_stances(const std::vector<FullBindingRow>& rows, FullCharac
         stance_names.push_back(name);
         FullStanceRule stance{};
         stance.name = name;
-        stance.max_frames = 60;
+        stance.is_mode = is_persistent_mode(name);
+        if (!stance.is_mode) stance.max_frames = 60;
         rules.stances.push_back(stance);
     };
     for (const auto& row : rows) {
@@ -629,6 +634,7 @@ std::vector<FullBoundMove> bind_full_combat_moves(
         const double travel = geometry_value(row.measured_travel, "travel", fallback.travel);
 
         int required_stance = -1;
+        int required_mode = -1;
         bool requires_back_turned = false;
         std::vector<std::string> stances;
         for (const auto& stance : row.stances) {
@@ -639,34 +645,47 @@ std::vector<FullBoundMove> bind_full_combat_moves(
         }
         // A stance chain ("NSS.KIN.f+1+2", "MD1.HSP.b+4", "LTG.KNK.4,1+2"): the move is done from the
         // stance written right before its input; the earlier ones are a mode or the way in.
-        // Conditions written like stances (counter hit, a grounded or airborne opponent) are not
-        // modeled; a chain move that is a mode's version of a move the stance already has is left
-        // to that move (the engine has one stance at a time); any other chain binds from its
-        // last stance, provisionally.
+        // Conditions written like stances (counter hit) are not modeled; a two-token chain that is
+        // a mode's version of a move its stance already has ("NSS.KIN.f+1+2", "WAR.FUJ.2") binds
+        // with both required_mode and required_stance; any other chain binds from its last stance,
+        // provisionally.
+        std::string mode_prefix;
         if (stances.size() > 1) {
             static const std::vector<std::string> conditions = {"CH", "OTG", "(AIRBORNE)", "AIRBORNE"};
-            std::string proximate;
+            std::vector<std::string> prefixes;
             std::size_t prefix_end = 0;
             for (std::size_t start = 0;;) {  // the prefix tokens in command order
                 const auto dot = row.command.find('.', start);
                 if (dot == std::string::npos) break;
                 const std::string token = row.command.substr(start, dot - start);
                 if (std::find(stances.begin(), stances.end(), token) == stances.end()) break;
-                proximate = token;
+                prefixes.push_back(token);
                 prefix_end = dot + 1;
                 start = dot + 1;
             }
+            const std::string proximate = prefixes.empty() ? std::string{} : prefixes.back();
             const auto condition = std::find_first_of(stances.begin(), stances.end(), conditions.begin(), conditions.end());
             if (condition != stances.end()) {
                 blockers.push_back("situational requirement not modeled: " + *condition);
-            } else if (proximate.empty() || !geometry) {
+            } else if (proximate.empty()) {
                 blockers.push_back("more than one stance requirement");
-            } else if (commands.count(row.character + ' ' + proximate + '.' + row.command.substr(prefix_end))) {
-                blockers.push_back("mode version of " + proximate + "." + row.command.substr(prefix_end) +
-                                   " (one stance at a time)");
+            } else if (prefixes.size() == 2 &&
+                       commands.count(row.character + ' ' + proximate + '.' + row.command.substr(prefix_end))) {
+                mode_prefix = prefixes.front();
+                stances = {proximate};
+            } else if (!geometry) {
+                blockers.push_back("more than one stance requirement");
             } else {
                 bound.provisional = true;
                 stances = {proximate};
+            }
+        }
+        if (!mode_prefix.empty()) {
+            const auto found = std::find(options.stance_names.begin(), options.stance_names.end(), mode_prefix);
+            if (found == options.stance_names.end()) {
+                blockers.push_back("unknown stance: " + mode_prefix);
+            } else {
+                required_mode = static_cast<int>(found - options.stance_names.begin());
             }
         }
         for (const auto& stance : stances) {
@@ -789,6 +808,7 @@ std::vector<FullBoundMove> bind_full_combat_moves(
         spec.required_posture = row.posture == "crouching" || row.posture == "while_standing"
             ? FullPosture::Crouching : FullPosture::Standing;
         spec.required_stance = required_stance;
+        spec.required_mode = required_mode;
         spec.result_stance = result_stance;
         spec.requires_heat = row.requires_heat;
         spec.requires_rage = row.requires_rage;
@@ -856,6 +876,7 @@ FullCharacterRuleSet load_full_combat_character_rules(const std::filesystem::pat
         FullStanceRule stance{};
         stance.name = row.at("stance");
         stance.can_guard = row.at("can_guard") == "1";
+        stance.is_mode = is_persistent_mode(stance.name);
         stance.max_frames = to_int(row.at("max_frames"));
         for (const auto& level : split(row.at("auto_parry"), '|')) {
             if (level == "high") stance.auto_parry |= FullLevelHigh;

@@ -1175,6 +1175,95 @@ void test_opponent_posture_situations_and_unblockable() {
           "wall-splat move is legal only when opponent is wall-splatted");
 }
 
+void test_compound_mode_and_stance() {
+    // Persistent mode (NSS = 0) + transient stance (KIN = 1): orthogonal state.
+    FullStanceRule nss{};
+    nss.name = "NSS";
+    nss.is_mode = true;
+    FullStanceRule kin{};
+    kin.name = "KIN";
+    kin.can_guard = false;
+    kin.max_frames = 30;
+
+    FullCharacterRules rules{};
+    rules.stances = {nss, kin};
+
+    FullMoveSpec enter_nss{};
+    enter_nss.stable_id = "test:enter_nss";
+    enter_nss.recovery = 6;
+    enter_nss.result_stance = 0;
+
+    FullMoveSpec enter_kin{};
+    enter_kin.stable_id = "test:enter_kin";
+    enter_kin.recovery = 6;
+    enter_kin.result_stance = 1;
+
+    auto nss_only = strike(FullHitLevel::Mid, 12.0);
+    nss_only.stable_id = "test:nss_only";
+    nss_only.required_stance = 0;  // single-stance mode move (e.g. NSS.1+4)
+
+    auto kin_only = strike(FullHitLevel::Mid, 14.0);
+    kin_only.stable_id = "test:kin_only";
+    kin_only.required_stance = 1;  // plain stance move (e.g. KIN.f+1+2)
+
+    auto nss_kin = strike(FullHitLevel::Mid, 20.0);
+    nss_kin.stable_id = "test:nss_kin";
+    nss_kin.required_mode = 0;
+    nss_kin.required_stance = 1;  // compound mode+stance move (e.g. NSS.KIN.f+1+2)
+
+    FullCombatEngine engine({std::vector<FullMoveSpec>{enter_nss, enter_kin, nss_only, kin_only, nss_kin},
+                             std::vector<FullMoveSpec>{jab()}},
+                            {}, {rules, FullCharacterRules{}});
+    engine.reset(-0.4, 0.4);
+
+    // 1. Neutral: neither mode nor stance is active.
+    check(engine.state().fighters[0].mode == -1 && engine.state().fighters[0].stance == -1,
+          "fighter starts with no mode and no stance");
+    check(!engine.legal(0, use(2)) && !engine.legal(0, use(3)) && !engine.legal(0, use(4)),
+          "mode, stance, and compound moves are illegal in neutral");
+
+    // 2. Stance only (KIN without NSS): plain KIN is legal, compound NSS.KIN is illegal.
+    run(engine, enter_kin.total_frames(), use(1), kIdle);
+    check(engine.state().fighters[0].mode == -1 && engine.state().fighters[0].stance == 1,
+          "entering KIN without mode sets stance=1 and leaves mode=-1");
+    check(!engine.legal(0, use(2)) && engine.legal(0, use(3)) && !engine.legal(0, use(4)),
+          "compound mode+stance move is illegal when only stance is active");
+
+    // 3. Enter persistent mode (NSS): mode=0, stance=-1; mode-only is legal, compound is illegal.
+    run(engine, enter_nss.total_frames(), use(0), kIdle);
+    check(engine.state().fighters[0].mode == 0 && engine.state().fighters[0].stance == -1,
+          "entering a mode stance sets fighter.mode and leaves fighter.stance=-1");
+    check(engine.legal(0, use(2)) && !engine.legal(0, use(3)) && !engine.legal(0, use(4)),
+          "compound mode+stance move is illegal when only mode is active");
+
+    // 4. Walking preserves persistent mode.
+    run(engine, 2, act(FullUniversal::WalkForward), kIdle, act(FullUniversal::WalkForward), kIdle);
+    check(engine.state().fighters[0].mode == 0 && engine.state().fighters[0].stance == -1,
+          "movement preserves persistent mode");
+    check(engine.legal(0, use(2)), "mode-only move remains legal after movement");
+
+    // 5. Entering KIN while in NSS preserves mode=0 and sets stance=1: compound move becomes legal.
+    run(engine, enter_kin.total_frames(), use(1), kIdle);
+    check(engine.state().fighters[0].mode == 0 && engine.state().fighters[0].stance == 1,
+          "entering a transient stance preserves persistent mode");
+    check(!engine.legal(0, use(2)) && engine.legal(0, use(3)) && engine.legal(0, use(4)),
+          "compound mode+stance move is legal when BOTH mode and stance are active");
+
+    // 6. Executing the compound move connects and preserves mode after returning to neutral stance.
+    const auto recorded = run(engine, nss_kin.total_frames(), use(4), act(FullUniversal::WalkForward), kIdle,
+                              act(FullUniversal::WalkForward));
+    check(recorded.contacts.size() == 1 && recorded.contacts[0].contact == FullContact::Hit &&
+              std::abs(recorded.contacts[0].damage - 20.0) < 1e-9,
+          "compound mode+stance move executes and deals its damage");
+    check(engine.state().fighters[0].mode == 0 && engine.state().fighters[0].stance == -1,
+          "persistent mode survives after executing a compound mode+stance move");
+
+    // 7. New round clears both mode and stance.
+    engine.next_round(-0.4, 0.4);
+    check(engine.state().fighters[0].mode == -1 && engine.state().fighters[0].stance == -1,
+          "next_round clears persistent mode and stance");
+}
+
 }  // namespace
 
 int main() {
@@ -1202,6 +1291,7 @@ int main() {
         test_recoverable_health_rage_and_ko();
         test_reversal_armor_spike_float_and_trades();
         test_opponent_posture_situations_and_unblockable();
+        test_compound_mode_and_stance();
     } catch (const std::exception& error) {
         std::cerr << "engine test error: " << error.what() << '\n';
         return EXIT_FAILURE;
