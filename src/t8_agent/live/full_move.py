@@ -42,6 +42,9 @@ _STATE_HEADER = struct.Struct("<8sIQQdQQQiQ4fQ8f4Q3Bi")
 _STATE_MAGIC = b"T8RUNV2\0"
 # Full-move trainer state (src/full_move_train.cpp save_state).
 _FULL_MOVE_MAGIC = b"T8FMV1\0\0"
+_UNIVERSAL_INDEX = {name: index for index, name in enumerate(FULL_MOVE_UNIVERSAL_ACTIONS)}
+_HEAT_DASH_INDEX = _UNIVERSAL_INDEX["heat_dash"]
+_WAKEUP_INDICES = tuple(_UNIVERSAL_INDEX[name] for name in ("wakeup_stand", "wakeup_roll", "tech_roll"))
 
 
 @dataclass(frozen=True)
@@ -203,8 +206,12 @@ def live_legal_mask(
         return mask
     downed = observed.airborne is not False or observed.knocked_down is not False
     if not downed:
-        # Heat Dash, wake-ups, and tech rolls have no validated controller input yet.
         mask[1:len(UNIVERSAL_ACTIONS)] = True
+        if observed.heat is True:
+            mask[_HEAT_DASH_INDEX] = True
+    elif observed.knocked_down is True and observed.airborne is not True:
+        for index in _WAKEUP_INDICES:
+            mask[index] = True
     moves_by_id = {move["stable_id"]: move for move in catalog.moves}
     practice = (ledger or {}).get("moves") or {}
     for index in range(table.universal_count, len(table)):
@@ -288,7 +295,7 @@ def dispatch_candidate(controller: Any, table: CandidateTable, index: int, *,
     stable_id = table.stable_ids[index]
     if table.is_universal(index):
         name = stable_id[len(UNIVERSAL_PREFIX):]
-        if name not in UNIVERSAL_ACTIONS:
+        if name not in FULL_MOVE_UNIVERSAL_ACTIONS:
             raise ValueError(f"{stable_id} has no validated controller input")
         action = SimAction(name)
         return bool(controller.send_action(action, expected_generation=expected_generation))

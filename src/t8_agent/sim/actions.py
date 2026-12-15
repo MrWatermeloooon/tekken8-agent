@@ -33,3 +33,7 @@ class SimAction(str, Enum):
     HEAT_BURST = "heat_burst"
     HEAT_SMASH = "heat_smash"
     RAGE_ART = "rage_art"
+    HEAT_DASH = "heat_dash"
+    WAKEUP_STAND = "wakeup_stand"
+    WAKEUP_ROLL = "wakeup_roll"
+    TECH_ROLL = "tech_roll"

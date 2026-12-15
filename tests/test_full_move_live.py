@@ -162,7 +162,7 @@ def test_live_mask_rejects_moves_that_depend_on_unknown_state(catalog):
     for stable_id in legal_ids:
         rule = moves[stable_id.split("~", 1)[0]]["legal_state"]
         assert not rule["requires_heat"] and not rule["stances"] and not rule["situations"]
-    # The 18 live universal actions are sendable; Heat Dash, wake-ups, and tech rolls are not yet.
+    # Standing with heat=False: the 18 base universal actions are legal; Heat Dash, wake-ups, and tech roll are masked.
     assert mask[:len(UNIVERSAL_ACTIONS)].all() and not mask[len(UNIVERSAL_ACTIONS):len(FULL_MOVE_UNIVERSAL_ACTIONS)].any()
     # Strict mode also needs a Practice pass with provenance for each move.
     assert not live_legal_mask(table, catalog, known)[len(FULL_MOVE_UNIVERSAL_ACTIONS):].any()
@@ -288,3 +288,110 @@ def test_full_move_trainer_state_identity_and_provisional_refusal(tmp_path, cata
     _, table = verify_full_move_checkpoint(checkpoint, catalog, "jun", validation_root=tmp_path,
                                            allow_unvalidated=True)
     assert table.character == "jun"
+
+
+def test_live_legal_mask_handles_heat_dash_knockdown_and_airborne(catalog):
+    table = build_candidate_table(catalog, "jun")
+    idx = table.index_of
+
+    # Standing with heat=False or heat=None: base universals (incl. throw breaks) legal; heat_dash and wakeups masked.
+    for heat_value in (False, None):
+        standing = ObservedMoveState(busy=False, airborne=False, knocked_down=False,
+                                     posture="standing", stance="", heat=heat_value, rage=False)
+        mask = live_legal_mask(table, catalog, standing, require_validated=False)
+        assert mask[:len(UNIVERSAL_ACTIONS)].all()
+        assert mask[idx("universal:throw_break_1")] and mask[idx("universal:throw_break_2")]
+        assert not mask[idx("universal:heat_dash")]
+        assert not mask[idx("universal:wakeup_stand")]
+        assert not mask[idx("universal:wakeup_roll")]
+        assert not mask[idx("universal:tech_roll")]
+
+    # Standing with heat=True: heat_dash becomes legal; wakeups and tech_roll stay masked.
+    in_heat = ObservedMoveState(busy=False, airborne=False, knocked_down=False,
+                                posture="standing", stance="", heat=True, rage=False)
+    heat_mask = live_legal_mask(table, catalog, in_heat, require_validated=False)
+    assert heat_mask[:len(UNIVERSAL_ACTIONS)].all()
+    assert heat_mask[idx("universal:heat_dash")]
+    assert not heat_mask[idx("universal:wakeup_stand")]
+    assert not heat_mask[idx("universal:wakeup_roll")]
+    assert not heat_mask[idx("universal:tech_roll")]
+
+    # Knocked down (not busy, not airborne): only neutral, wakeup_stand, wakeup_roll, tech_roll are legal.
+    expected_kd = {"universal:neutral", "universal:wakeup_stand", "universal:wakeup_roll", "universal:tech_roll"}
+    for airborne_value in (False, None):
+        knocked_down = ObservedMoveState(busy=False, airborne=airborne_value, knocked_down=True,
+                                         posture="standing", stance="", heat=True, rage=True)
+        kd_mask = live_legal_mask(table, catalog, knocked_down, require_validated=False)
+        legal_kd = {table.stable_ids[i] for i in np.flatnonzero(kd_mask)}
+        assert legal_kd == expected_kd
+
+    # Knocked down while busy: only neutral.
+    kd_busy = ObservedMoveState(busy=True, airborne=False, knocked_down=True)
+    kd_busy_mask = live_legal_mask(table, catalog, kd_busy, require_validated=False)
+    assert {table.stable_ids[i] for i in np.flatnonzero(kd_busy_mask)} == {"universal:neutral"}
+
+    # Airborne (regardless of knocked_down / heat): only neutral.
+    for kd_value in (False, None, True):
+        airborne = ObservedMoveState(busy=False, airborne=True, knocked_down=kd_value, heat=True)
+        air_mask = live_legal_mask(table, catalog, airborne, require_validated=False)
+        assert {table.stable_ids[i] for i in np.flatnonzero(air_mask)} == {"universal:neutral"}
+
+
+def test_dispatch_full_move_universal_actions_and_facing(catalog):
+    class RecordingGamepad(FakeGamepad):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pressed: list[str] = []
+
+        def press_button(self, *, button: str) -> None:
+            self.pressed.append(button)
+            super().press_button(button=button)
+
+    table = build_candidate_table(catalog, "jun")
+    pad = RecordingGamepad()
+    controller = VGamepadInputBackend(gamepad=pad, facing=1, tap_seconds=0.0, dash_gap_seconds=0.0,
+                                      sidestep_seconds=0.0, jump_seconds=0.0)
+    controller.set_enabled(True)
+
+    # Facing right (+1): heat_dash -> right, wakeup_stand -> up, wakeup_roll -> left,
+    # tech_roll -> x (lp), throw_break_1 -> x (lp), throw_break_2 -> y (rp).
+    expected_facing_right = {
+        "universal:heat_dash": ["right"],
+        "universal:wakeup_stand": ["up"],
+        "universal:wakeup_roll": ["left"],
+        "universal:tech_roll": ["x"],
+        "universal:throw_break_1": ["x"],
+        "universal:throw_break_2": ["y"],
+    }
+    for stable_id, expected_buttons in expected_facing_right.items():
+        pad.pressed.clear()
+        assert dispatch_candidate(controller, table, table.index_of(stable_id))
+        assert pad.pressed == expected_buttons, f"{stable_id} (facing=+1) sent {pad.pressed}"
+        assert not pad.held, f"{stable_id} left buttons held: {pad.held}"
+
+    # Direct aliases throw_break1 / throw_break2 also map to lp / rp taps.
+    pad.pressed.clear()
+    assert controller.send_action("throw_break1")
+    assert pad.pressed == ["x"] and not pad.held
+    pad.pressed.clear()
+    assert controller.send_action("throw_break2")
+    assert pad.pressed == ["y"] and not pad.held
+
+    # Flip facing (-1): heat_dash flips to left, wakeup_roll flips to right; up and lp stay unchanged.
+    assert controller.flip_facing() == -1
+    expected_facing_left = {
+        "universal:heat_dash": ["left"],
+        "universal:wakeup_stand": ["up"],
+        "universal:wakeup_roll": ["right"],
+        "universal:tech_roll": ["x"],
+    }
+    for stable_id, expected_buttons in expected_facing_left.items():
+        pad.pressed.clear()
+        assert dispatch_candidate(controller, table, table.index_of(stable_id))
+        assert pad.pressed == expected_buttons, f"{stable_id} (facing=-1) sent {pad.pressed}"
+        assert not pad.held
+
+    # Every full-move universal action dispatches cleanly.
+    for index in range(table.universal_count):
+        assert dispatch_candidate(controller, table, index)
+        controller.release_all()

@@ -517,6 +517,8 @@ class VGamepadInputBackend(InputBackend):
             SimAction.THROW_BREAK_1.value: ["lp"],
             SimAction.THROW_BREAK_2.value: ["rp"],
             SimAction.THROW_BREAK_1_2.value: ["lp", "rp"],
+            "throw_break1": ["lp"],
+            "throw_break2": ["rp"],
             SimAction.JAB.value: ["lp"],
             SimAction.DF1.value: ["down", forward, "lp"],
             SimAction.F2.value: [forward, "rp"],
@@ -526,6 +528,10 @@ class VGamepadInputBackend(InputBackend):
             SimAction.HEAT_BURST.value: ["rp", "lk"],
             SimAction.HEAT_SMASH.value: ["rp", "lk"],
             SimAction.RAGE_ART.value: ["down", forward, "lp", "rp"],
+            SimAction.HEAT_DASH.value: [forward],
+            SimAction.WAKEUP_STAND.value: ["up"],
+            SimAction.WAKEUP_ROLL.value: [back],
+            SimAction.TECH_ROLL.value: ["lp"],
         }
         buttons = []
         for name in mapping.get(action_value, []):
